@@ -1,0 +1,61 @@
+#!/sbin/sh
+# Put the stock Android boot image back, so the phone starts Android again.
+#
+# Flashes the stock boot image of this phone (saved before HackiOS was installed) into `boot`.
+# Nothing else is touched. Use it from TWRP when you want to leave HackiOS.
+
+OUTFD=$2
+ZIPFILE=$3
+
+ui_print() {
+	echo "ui_print $1" >&$OUTFD
+	echo "ui_print" >&$OUTFD
+}
+
+abort() {
+	ui_print "  $*"
+	ui_print "  Restore failed."
+	exit 1
+}
+
+ui_print " "
+ui_print "HackiOS for POCO X3 Pro (vayu)"
+ui_print "restore the stock Android boot"
+ui_print "----------------------------------------"
+ui_print " "
+
+[ "$(id -u)" = 0 ] || abort "not root in recovery"
+
+TMP=/tmp/hackios-restore
+rm -rf "$TMP"
+mkdir -p "$TMP" || abort "cannot use /tmp"
+if command -v unzip >/dev/null 2>&1; then UNZIP=unzip; else UNZIP="busybox unzip"; fi
+$UNZIP -o "$ZIPFILE" 'boot/*' -d "$TMP" >/dev/null 2>&1 || abort "cannot unpack the restore"
+
+STOCK=$(ls "$TMP"/boot/*.img 2>/dev/null | head -n 1)
+[ -n "$STOCK" ] && [ -f "$STOCK" ] || abort "no stock boot image in the zip"
+
+DEV=$(readlink -f /dev/block/by-name/boot 2>/dev/null)
+[ -n "$DEV" ] && [ -b "$DEV" ] || abort "no boot partition on this phone"
+case "$(cat "/sys/class/block/$(basename "$DEV")/uevent" 2>/dev/null)" in
+*PARTNAME=boot*) ;;
+*) abort "$DEV is not the boot partition" ;;
+esac
+
+ui_print "- stock image: $(basename "$STOCK")"
+ui_print "- writing it back to boot ..."
+
+dd if="$STOCK" of="$DEV" bs=1M 2>/dev/null || abort "writing boot failed"
+sync
+
+SIZE=$(wc -c < "$STOCK")
+BLOCKS=$(( (SIZE + 4095) / 4096 ))
+dd if="$DEV" of="$TMP/readback" bs=4096 count="$BLOCKS" 2>/dev/null || abort "reading boot back failed"
+head -c "$SIZE" "$TMP/readback" > "$TMP/readback.trim"
+cmp -s "$STOCK" "$TMP/readback.trim" || abort "boot did not read back the same"
+ui_print "- boot written and verified"
+
+rm -rf "$TMP"
+ui_print " "
+ui_print "- done: reboot to Android"
+ui_print " "

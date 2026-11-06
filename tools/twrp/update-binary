@@ -1,0 +1,98 @@
+#!/sbin/sh
+# HackiOS for POCO X3 Pro (vayu) -- TWRP installer.
+#
+# Flashes the HackiOS boot image (UEFI + xnuloader + kernel + root.apfs) into `boot`, then, if a
+# system.apfs is found on the phone's storage, writes it into the free tail of `super` where the
+# loader reads it (tools/write-sysimg.sh, SUPER_IMAGE_BLOCK in xnuloader/loader.c).
+#
+# Nothing else is touched: not userdata, not cust, not the Android system.
+
+OUTFD=$2
+ZIPFILE=$3
+
+ui_print() {
+	echo "ui_print $1" >&$OUTFD
+	echo "ui_print" >&$OUTFD
+}
+
+abort() {
+	ui_print "  $*"
+	ui_print "  Installation failed."
+	exit 1
+}
+
+ui_print " "
+ui_print "HackiOS for POCO X3 Pro (vayu)"
+ui_print "----------------------------------------"
+ui_print " "
+
+[ "$(id -u)" = 0 ] || abort "not root in recovery"
+
+TMP=/tmp/hackios-install
+rm -rf "$TMP"
+mkdir -p "$TMP" || abort "cannot use /tmp"
+if command -v unzip >/dev/null 2>&1; then UNZIP=unzip; else UNZIP="busybox unzip"; fi
+$UNZIP -o "$ZIPFILE" 'boot/*' 'tools/*' 'README.txt' -d "$TMP" >/dev/null 2>&1 || abort "cannot unpack the installer"
+
+BOOTIMG=$(ls "$TMP"/boot/*.img 2>/dev/null | head -n 1)
+[ -n "$BOOTIMG" ] && [ -f "$BOOTIMG" ] || abort "no boot image in the zip"
+
+DEV=$(readlink -f /dev/block/by-name/boot 2>/dev/null)
+[ -n "$DEV" ] && [ -b "$DEV" ] || abort "no boot partition on this phone"
+case "$(cat "/sys/class/block/$(basename "$DEV")/uevent" 2>/dev/null)" in
+*PARTNAME=boot*) ;;
+*) abort "$DEV is not the boot partition" ;;
+esac
+
+ui_print "- boot image: $(basename "$BOOTIMG")"
+ui_print "- partition:   $DEV"
+ui_print "- writing boot ..."
+
+dd if="$BOOTIMG" of="$DEV" bs=1M 2>/dev/null || abort "writing boot failed"
+sync
+
+# read it back: the first bytes, then the whole image
+SIZE=$(wc -c < "$BOOTIMG")
+BLOCKS=$(( (SIZE + 4095) / 4096 ))
+dd if="$DEV" of="$TMP/readback" bs=4096 count="$BLOCKS" 2>/dev/null || abort "reading boot back failed"
+head -c "$SIZE" "$TMP/readback" > "$TMP/readback.trim"
+cmp -s "$BOOTIMG" "$TMP/readback.trim" || abort "boot did not read back the same"
+ui_print "- boot written and verified"
+
+# keep the installer's helper on the phone, so it can be run again later
+if [ -d /sdcard ]; then
+	mkdir -p /sdcard/HackiOS
+	cp -f "$TMP"/tools/write-sysimg.sh /sdcard/HackiOS/write-sysimg.sh 2>/dev/null
+	cp -f "$TMP"/README.txt /sdcard/HackiOS/README.txt 2>/dev/null
+	ui_print "- tools copied to /sdcard/HackiOS"
+fi
+
+# the 2.4 GB system image: where somebody put it, if they did
+IMG=
+for f in /sdcard/system.apfs /sdcard/HackiOS/system.apfs /external_sd/system.apfs /usb_otg/system.apfs; do
+	[ -f "$f" ] && { IMG=$f; break; }
+done
+
+if [ -z "$IMG" ]; then
+	ui_print " "
+	ui_print "- no system.apfs found (looked in /sdcard, /sdcard/HackiOS,"
+	ui_print "  /external_sd and /usb_otg)"
+	ui_print "  copy system.apfs to the phone and run in the TWRP terminal:"
+	ui_print "    sh /sdcard/HackiOS/write-sysimg.sh /sdcard/system.apfs"
+else
+	ui_print " "
+	ui_print "- system image: $IMG"
+	ui_print "- writing it into the free tail of super (about 2.4 GB; this takes minutes) ..."
+	if sh "$TMP"/tools/write-sysimg.sh "$IMG"; then
+		ui_print "- system image written and verified"
+	else
+		ui_print "  WARNING: the system image was not written (see the recovery log)"
+	fi
+fi
+
+rm -rf "$TMP"
+ui_print " "
+ui_print "- done: reboot into HackiOS"
+ui_print "  menu: 15 s countdown, Power = boot now, Vol +/- = choose"
+ui_print "  back to Android: flash HackiOS-vayu-Restore-Android.zip"
+ui_print " "

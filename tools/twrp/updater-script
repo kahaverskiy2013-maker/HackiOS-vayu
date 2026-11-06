@@ -1,0 +1,3 @@
+#MAGIC
+# This is a shell installer: TWRP runs META-INF/com/google/android/update-binary.
+# The script is kept only because every recovery zip has one.

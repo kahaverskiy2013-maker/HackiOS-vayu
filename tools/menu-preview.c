@@ -82,6 +82,10 @@ static struct platform vayu_platform = { "vayu - POCO X3 Pro" };
 #define PLAT (&vayu_platform)
 static struct { uint64_t base; uint32_t width, height, stride; } SCREEN;
 
+static struct { uint64_t image_size; } SYSIMG = { 2491183104ULL };
+static int sysimg_open(void) { return 1; }
+static const void *store_find(const char *name) { (void)name; return (const void *)1; }
+
 #include "../ui.h"
 #include "../xnuloader/bootmenu.h"
 
@@ -117,8 +121,8 @@ main(int argc, char **argv)
 	}
 	BS_raw = calloc(1, sizeof(struct fake_bs));
 	ST_raw = calloc(1, sizeof(struct fake_st));
-	SCREEN.width = 1125;
-	SCREEN.height = 2436;
+	SCREEN.width = 1080;
+	SCREEN.height = 2400;
 	SCREEN.stride = SCREEN.width * 4;
 	SCREEN.base = (uint64_t)(uintptr_t)calloc((size_t)SCREEN.stride, SCREEN.height);
 

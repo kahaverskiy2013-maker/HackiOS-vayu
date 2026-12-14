@@ -28,11 +28,13 @@ for directory, name in rest_jobs:      # name — com.apple.assetsd.plist
 
 ## Что добавлено явно
 
-В `IOS_JOBS` (userland/build.sh) к `com.apple.PosterBoard` добавлен
-`com.apple.PaperBoard`: PosterBoard рисует живые обои, PaperBoard — их
-статичную подложку/локскрин. Оба — launch angels; `mkjobs.py` снимает у них
-`RunAtLoad`/`_ExperimentalNonLaunching`, чтобы их запускал клиент через
-Mach-сервис, а не launchd вслепую.
+В безопасный набор `IOS_JOBS` (userland/build.sh) добавлены `com.apple.assetsd`
+и `com.apple.tccd`: это реальные владельцы `com.apple.photos.service` и
+`com.apple.tccd`, которые запрашивает `PhotosPosterProvider`. Также явно
+добавлен `com.apple.PaperBoard` рядом с `com.apple.PosterBoard`: PosterBoard
+рисует живые обои, PaperBoard — их статичную подложку/локскрин. Оба — launch
+angels; `mkjobs.py` оставляет их demand-startable, снимая
+`_ExperimentalNonLaunching` (но не включая тяжёлые фоновые демоны).
 
 ## Что теперь доступно на demand
 

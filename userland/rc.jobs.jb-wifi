@@ -1,0 +1,4 @@
+# Start CoreMedia after the desktop is available; camera is deferred.
+/jb/usr/bin/sh /redwood/bin/media_bootstrap 60 &
+# Unlock the first-run lock screen so the installed tweaks/Sileo are visible.
+/redwood/bin/rwtouch wait 25 swipe 0.5 0.985 0.5 0.3 200 wait 55

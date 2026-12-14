@@ -1,0 +1,6 @@
+# Commands run by the launchd job com.redwood.demo (see com.redwood.demo.plist).
+/redwood/bin/hello_dyn started by launchd
+# Unlock through SpringBoard itself (inject_sb.c, com.redwood.unlock), not with a synthetic
+# swipe: a swipe up from the bottom edge opens the app switcher, and from then on a tap on the
+# screen lands on the switcher, where nothing happens.
+/redwood/bin/rwtouch wait 12 notify com.redwood.unlock &

@@ -1,9 +1,9 @@
 #!/sbin/sh
-# HackiOS for POCO X3 Pro (vayu) -- TWRP installer.
+# HackiOS v1.0 by kugg_tech for POCO X3 Pro (vayu) -- TWRP installer.
 #
-# Flashes the HackiOS boot image (UEFI + xnuloader + kernel + root.apfs) into `boot`, then, if a
-# system.apfs is found on the phone's storage, writes it into the free tail of `super` where the
-# loader reads it (tools/write-sysimg.sh, SUPER_IMAGE_BLOCK in xnuloader/loader.c).
+# Flashes HackiOS boot image (UEFI + xnuloader + kernel + root.apfs) into `boot`, then writes
+# system.apfs into the free tail of `super` either from bundled chunks inside this ZIP
+# (standalone ROM zip) or from storage (tools/write-sysimg.sh).
 #
 # Nothing else is touched: not userdata, not cust, not the Android system.
 
@@ -18,12 +18,15 @@ ui_print() {
 abort() {
 	ui_print "  $*"
 	ui_print "  Installation failed."
+	rm -rf /tmp/hackios-install
 	exit 1
 }
 
 ui_print " "
-ui_print "HackiOS for POCO X3 Pro (vayu)"
-ui_print "----------------------------------------"
+ui_print "========================================"
+ui_print "  HackiOS v1.0 for POCO X3 Pro (vayu)"
+ui_print "  by kugg_tech"
+ui_print "========================================"
 ui_print " "
 
 [ "$(id -u)" = 0 ] || abort "not root in recovery"
@@ -32,7 +35,7 @@ TMP=/tmp/hackios-install
 rm -rf "$TMP"
 mkdir -p "$TMP" || abort "cannot use /tmp"
 if command -v unzip >/dev/null 2>&1; then UNZIP=unzip; else UNZIP="busybox unzip"; fi
-$UNZIP -o "$ZIPFILE" 'boot/*' 'tools/*' 'README.txt' -d "$TMP" >/dev/null 2>&1 || abort "cannot unpack the installer"
+$UNZIP -o "$ZIPFILE" 'boot/*' 'tools/*' 'README.txt' 'system/system.meta' 'system/first.blk' 'system/last.blk' -d "$TMP" >/dev/null 2>&1 || true
 
 BOOTIMG=$(ls "$TMP"/boot/*.img 2>/dev/null | head -n 1)
 [ -n "$BOOTIMG" ] && [ -f "$BOOTIMG" ] || abort "no boot image in the zip"
@@ -44,55 +47,118 @@ case "$(cat "/sys/class/block/$(basename "$DEV")/uevent" 2>/dev/null)" in
 *) abort "$DEV is not the boot partition" ;;
 esac
 
-ui_print "- boot image: $(basename "$BOOTIMG")"
-ui_print "- partition:   $DEV"
-ui_print "- writing boot ..."
+ui_print "- Version: 1.0 (by kugg_tech)"
+ui_print "- Boot image: $(basename "$BOOTIMG")"
+ui_print "- Partition:  $DEV"
+ui_print "- Writing boot ..."
 
 dd if="$BOOTIMG" of="$DEV" bs=1M 2>/dev/null || abort "writing boot failed"
 sync
 
-# read it back: the first bytes, then the whole image
 SIZE=$(wc -c < "$BOOTIMG")
 BLOCKS=$(( (SIZE + 4095) / 4096 ))
 dd if="$DEV" of="$TMP/readback" bs=4096 count="$BLOCKS" 2>/dev/null || abort "reading boot back failed"
 head -c "$SIZE" "$TMP/readback" > "$TMP/readback.trim"
 cmp -s "$BOOTIMG" "$TMP/readback.trim" || abort "boot did not read back the same"
-ui_print "- boot written and verified"
+rm -f "$TMP/readback" "$TMP/readback.trim"
+ui_print "- Boot written and verified"
 
-# keep the installer's helper on the phone, so it can be run again later
 if [ -d /sdcard ]; then
 	mkdir -p /sdcard/HackiOS
-	cp -f "$TMP"/tools/write-sysimg.sh /sdcard/HackiOS/write-sysimg.sh 2>/dev/null
-	cp -f "$TMP"/README.txt /sdcard/HackiOS/README.txt 2>/dev/null
-	ui_print "- tools copied to /sdcard/HackiOS"
+	[ -f "$TMP/tools/write-sysimg.sh" ] && cp -f "$TMP"/tools/write-sysimg.sh /sdcard/HackiOS/write-sysimg.sh 2>/dev/null
+	[ -f "$TMP/README.txt" ] && cp -f "$TMP"/README.txt /sdcard/HackiOS/README.txt 2>/dev/null
 fi
 
-# the 2.4 GB system image: where somebody put it, if they did
-IMG=
-for f in /sdcard/system.apfs /sdcard/HackiOS/system.apfs /external_sd/system.apfs /usb_otg/system.apfs; do
-	[ -f "$f" ] && { IMG=$f; break; }
-done
+if [ -f "$TMP/system/system.meta" ]; then
+	# Full standalone ROM ZIP: bundled system.apfs chunks written directly to super tail
+	. "$TMP/system/system.meta"
+	BS=4096
+	BASE_BLOCK=1310720
+	SDEV=$(readlink -f /dev/block/by-name/super 2>/dev/null || true)
+	[ -n "$SDEV" ] && [ -b "$SDEV" ] || abort "no super partition on this phone"
+	SUEVENT=$(cat "/sys/class/block/$(basename "$SDEV")/uevent" 2>/dev/null || true)
+	case "$SUEVENT" in
+	*PARTNAME=super*) ;;
+	*) abort "$SDEV is not super ($SUEVENT)" ;;
+	esac
+	PRODUCT=$(getprop ro.product.device 2>/dev/null || true)
+	[ "$PRODUCT" = vayu ] || abort "expected vayu, got '$PRODUCT'"
+	START=$(cat "/sys/class/block/$(basename "$SDEV")/start" 2>/dev/null || true)
+	DSZ=$(cat "/sys/class/block/$(basename "$SDEV")/size" 2>/dev/null || true)
+	[ "$START" = 393216 ] || abort "unexpected vayu super start: $START"
+	[ "$DSZ" = 17825792 ] || abort "unexpected vayu super size: $DSZ"
 
-if [ -z "$IMG" ]; then
-	ui_print " "
-	ui_print "- no system.apfs found (looked in /sdcard, /sdcard/HackiOS,"
-	ui_print "  /external_sd and /usb_otg)"
-	ui_print "  copy system.apfs to the phone and run in the TWRP terminal:"
-	ui_print "    sh /sdcard/HackiOS/write-sysimg.sh /sdcard/system.apfs"
-else
-	ui_print " "
-	ui_print "- system image: $IMG"
-	ui_print "- writing it into the free tail of super (about 2.4 GB; this takes minutes) ..."
-	if sh "$TMP"/tools/write-sysimg.sh "$IMG"; then
-		ui_print "- system image written and verified"
+	dd if="$SDEV" of="$TMP/old.blk" bs="$BS" skip="$BASE_BLOCK" count=1 2>/dev/null || abort "cannot read super slot"
+	OLD_MAGIC=$(od -An -tx1 -j32 -N4 "$TMP/old.blk" | tr -d '[:space:]')
+	if [ "$OLD_MAGIC" = 4e585342 ]; then
+		OLD_BS=$(od -An -tu4 -j36 -N4 "$TMP/old.blk" | tr -d '[:space:]')
+		set -- $(od -An -tu4 -j40 -N8 "$TMP/old.blk")
+		OLD_BLOCKS=$(awk -v lo="$1" -v hi="$2" 'BEGIN { printf "%.0f", lo + hi * 4294967296 }')
+		[ "$OLD_BS" = "$BS" ] && [ "$OLD_BLOCKS" -gt 0 ] || abort "existing APFS header invalid"
+		awk -v b="$BASE_BLOCK" -v old="$OLD_BLOCKS" -v d="$DSZ" 'BEGIN { exit !((b + old) * 8 <= d) }' || abort "existing APFS exceeds super"
+		awk -v n="$TOTAL_BLOCKS" -v old="$OLD_BLOCKS" 'BEGIN { exit !(n <= old + 4096) }' || abort "new image grows by >16 MiB"
+		ui_print "- Updating HackiOS system image ($OLD_BLOCKS -> $TOTAL_BLOCKS blocks) ..."
 	else
-		ui_print "  WARNING: the system image was not written (see the recovery log)"
+		NONZERO=$(dd if="$SDEV" bs="$BS" skip="$BASE_BLOCK" count="$TOTAL_BLOCKS" 2>/dev/null | tr -d '\000' | wc -c)
+		[ "$NONZERO" -eq 0 ] || abort "super tail is neither APFS nor zeroed; refusing write"
+		ui_print "- Writing HackiOS system image ($TOTAL_BLOCKS blocks) ..."
+	fi
+	awk -v b="$BASE_BLOCK" -v n="$TOTAL_BLOCKS" -v d="$DSZ" 'BEGIN { exit !((b + n) * 8 <= d) }' || abort "system.apfs does not fit in super tail"
+
+	CUR_BLOCK=$BASE_BLOCK
+	IDX=0
+	for p in $PARTS; do
+		IDX=$((IDX + 1))
+		ui_print "- Extracting and flashing part $IDX/$PART_COUNT ..."
+		$UNZIP -p "$ZIPFILE" "system/$p" > "$TMP/$p" || abort "failed to extract $p"
+		PSZ=$(wc -c < "$TMP/$p")
+		PBLOCKS=$(awk -v s="$PSZ" -v b="$BS" 'BEGIN { printf "%.0f", s / b }')
+		IS_MB=$(awk -v s="$PSZ" -v cb="$CUR_BLOCK" 'BEGIN { exit !(s % 1048576 == 0 && (cb * 4096) % 1048576 == 0) }' && echo 1 || echo 0)
+		if [ "$IS_MB" = 1 ]; then
+			SEEK_MB=$(awk -v cb="$CUR_BLOCK" 'BEGIN { printf "%.0f", cb * 4096 / 1048576 }')
+			dd if="$TMP/$p" of="$SDEV" bs=1M seek="$SEEK_MB" conv=notrunc 2>/dev/null || \
+				dd if="$TMP/$p" of="$SDEV" bs="$BS" seek="$CUR_BLOCK" conv=notrunc 2>/dev/null || \
+				abort "dd failed for $p"
+		else
+			dd if="$TMP/$p" of="$SDEV" bs="$BS" seek="$CUR_BLOCK" conv=notrunc 2>/dev/null || abort "dd failed for $p"
+		fi
+		rm -f "$TMP/$p"
+		CUR_BLOCK=$(awk -v cb="$CUR_BLOCK" -v pb="$PBLOCKS" 'BEGIN { printf "%.0f", cb + pb }')
+	done
+	sync
+
+	dd if="$SDEV" of="$TMP/chk_first" bs="$BS" skip="$BASE_BLOCK" count=1 2>/dev/null || abort "verify first block read failed"
+	cmp -s "$TMP/system/first.blk" "$TMP/chk_first" || abort "system first block verify failed"
+	LAST_BLOCK=$(awk -v b="$BASE_BLOCK" -v n="$TOTAL_BLOCKS" 'BEGIN { printf "%.0f", b + n - 1 }')
+	dd if="$SDEV" of="$TMP/chk_last" bs="$BS" skip="$LAST_BLOCK" count=1 2>/dev/null || abort "verify last block read failed"
+	cmp -s "$TMP/system/last.blk" "$TMP/chk_last" || abort "system last block verify failed"
+	ui_print "- System image written and verified"
+else
+	# Lightweight installer ZIP: look for external system.apfs on storage
+	IMG=
+	for f in /sdcard/system.apfs /sdcard/HackiOS/system.apfs /external_sd/system.apfs /usb_otg/system.apfs; do
+		[ -f "$f" ] && { IMG=$f; break; }
+	done
+
+	if [ -z "$IMG" ]; then
+		ui_print " "
+		ui_print "- No system.apfs found on /sdcard (boot updated only)"
+	else
+		ui_print " "
+		ui_print "- System image: $IMG"
+		ui_print "- Writing it into the free tail of super ..."
+		if sh "$TMP"/tools/write-sysimg.sh "$IMG"; then
+			ui_print "- System image written and verified"
+		else
+			ui_print "  WARNING: system image was not written (see recovery log)"
+		fi
 	fi
 fi
 
 rm -rf "$TMP"
 ui_print " "
-ui_print "- done: reboot into HackiOS"
-ui_print "  menu: 15 s countdown, Power = boot now, Vol +/- = choose"
-ui_print "  back to Android: flash HackiOS-vayu-Restore-Android.zip"
+ui_print "========================================"
+ui_print "  HackiOS v1.0 by kugg_tech installed!"
+ui_print "  Reboot to start iOS 16.5"
+ui_print "========================================"
 ui_print " "

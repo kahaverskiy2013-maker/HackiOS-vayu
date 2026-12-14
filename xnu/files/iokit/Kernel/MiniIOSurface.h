@@ -1,9 +1,9 @@
 /*
- * MiniIOSurface: a stand-in for Apple's closed IOSurface.kext, enough of it for the iOS
+ * MiniIOSurface: a stand-in for Apple's closed IOSurface.kext, enough of it for the Darwin
  * window server and its clients to share pixel buffers on a machine without Apple hardware.
  *
  * The protocol (user client selectors, traps and the layout of the structures the kernel
- * hands to IOSurface.framework) was worked out from the user-space side of iOS 16.5.
+ * hands to IOSurface.framework) was worked out from the user-space side of Darwin userland 16.5.
  */
 #ifndef _IOKIT_MINIIOSURFACE_H
 #define _IOKIT_MINIIOSURFACE_H
@@ -116,8 +116,15 @@ public:
 	IOMemoryMap *                   clientMap;
 	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
+	/*
+	 * ... or the pixels are a frame the loader kept below 4 GB for the display (boot-arg fb_zero=1):
+	 * then `memory` is the page of shared state alone, `scanout` is the frame's pixels and
+	 * `scanoutSlot` says which frame they are in (MiniIOSurface.cpp).
+	 */
+	IOMemoryDescriptor *            scanout;
+	int                             scanoutSlot;    /* -1: the pixels are not a scanout frame */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
-	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; RedwoodGPU.cpp) */
+	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; hakios.gpu.cpp) */
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -128,6 +135,8 @@ public:
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE
 	{
+		scanout = NULL;
+		scanoutSlot = -1;
 		return OSObject::init();
 	}
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -156,15 +165,37 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+MiniIOSurface * MiniIOSurfaceCopyForDisplay(uint32_t sid);
+void MiniIOSurfaceDisplayDone(MiniIOSurface *surface);
 /*
  * What making and freeing surfaces has cost since this was last asked: how many, microseconds
  * each; how many got memory that was kept from one before.
  */
 void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again);
+/*
+ * A surface whose pixels are a frame the loader kept for the display (boot-arg fb_zero=1): where
+ * the frame is in physical memory, and how long a row of the pixels is. False for any other surface.
+ */
+bool            MiniIOSurfaceScanout(MiniIOSurface * surface, uint64_t * phys, uint32_t * bytesPerRow);
+/* The scanout pool: how many frames the loader kept and how many surfaces have one now (for the framebuffer's log). */
+void            MiniIOSurfacePoolInfo(uint32_t * slots, uint32_t * used);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
-/* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (RedwoodGPU.cpp). */
+/* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/*
+ * The fence of the last submission handed to the GPU when this is asked (0: none has been): what a
+ * swap is presented no sooner than, whatever the submission named (hakios.gpu.cpp).
+ */
+uint32_t        MiniIOSurfaceFenceNow(void);
+/* That fence, read from the surface instead: the last submission that named its pixels. */
+uint32_t        MiniIOSurfaceFence(MiniIOSurface * surface);
+/* Wait, for so many milliseconds at most, until submission `fence` is done. */
+bool            MiniIOSurfaceFenceDone(uint32_t fence, uint64_t milliseconds);
+/* Has the GPU been given the surface again since `fence`? (the pixels copied were being drawn over) */
+bool            MiniIOSurfaceRedrawn(MiniIOSurface * surface, uint32_t fence);
+/* Take the GPU's writes to a surface's pixels into this processor's view, before it reads them. */
+void            MiniIOSurfaceToCpu(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

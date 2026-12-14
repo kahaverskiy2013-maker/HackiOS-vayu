@@ -32,22 +32,7 @@ void psci_smp_init(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
-void psci_system_off(void) __dead2;
-void psci_system_reset(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
-}
-
-static int
-generic_pe_halt_restart(unsigned int type)
-{
-	if (type == kPEHaltCPU) {
-		IOLog("GenericARMPE: shutting down system via PSCI_SYSTEM_OFF...\n");
-		psci_system_off();
-	} else if (type == kPERestartCPU) {
-		IOLog("GenericARMPE: rebooting system via PSCI_SYSTEM_RESET...\n");
-		psci_system_reset();
-	}
-	return 0;
 }
 
 /*
@@ -313,13 +298,12 @@ GenericARMPE::start(IOService * provider)
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
 
-	PE_halt_restart = generic_pe_halt_restart;
-
-	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
+	/* Stand-ins for the closed graphics drivers that the Darwin window server talks to. */
 	MiniIOSurfaceStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleKeyStoreStart();
 	MiniIONetworkStackStart();
+	MiniAppleStockholmStart();      /* boot-arg vayu_nfc_ios=1 only */
 	return true;
 }
 
@@ -401,7 +385,7 @@ GenericARMPE::excludeList(void)
 
 /*
  * hw.machine. On Apple's devices it is the product type ("iPhone10,3"), from the device tree's
- * "model", and iOS decides from it what kind of device it is on: with anything it does not know
+ * "model", and Darwin decides from it what kind of device it is on: with anything it does not know
  * MobileGestalt settles for an iPod touch.
  */
 bool

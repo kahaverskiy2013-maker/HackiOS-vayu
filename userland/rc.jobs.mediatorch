@@ -1,0 +1,11 @@
+# The default bring-up, and then the flashlight as a program works it: mediaserverd is started late by
+# its launchd job (src/media_start.c, MEDIA_DELAY), so nothing of the media server is up before the
+# interface is; the flashlight is asked for after it has had time to register its services.
+/redwood/bin/hello_dyn started by launchd
+/redwood/bin/svc_test
+/redwood/bin/surf_test
+/bin/ps -A
+/redwood/bin/mg_test
+/redwood/bin/cpu_test
+/redwood/bin/cpu_test 240 &
+/redwood/bin/torch_test wait 100 state level 1.0 wait 6 state off wait 1 state

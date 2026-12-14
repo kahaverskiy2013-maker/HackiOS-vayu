@@ -158,10 +158,64 @@ give_up(const char *why)
 
 /* ---- pins ------------------------------------------------------------------------------------------ */
 
-#define TLMM_PHYS               0x0f100000UL
-#define TLMM_SIZE               0x100000UL
-#define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
-#define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
+/*
+ * On SM8150 (vayu) the pads are not one window: they are four blocks of 3 MB each (west
+ * 0x03100000, east 0x03500000, north 0x03900000, south 0x03d00000), a pad's registers at
+ * block + 0x1000 * pin; which pin sits in which block is drivers/pinctrl/qcom/pinctrl-sm8150.c's
+ * PINGROUP table (same as vayu_touch.c). The single 0x0f100000 window this driver knew is not
+ * there on this SoC: reading it stops the bus and the thread with it (that is where cam=4/5
+ * stopped on vayu). Only the pins touched are mapped, one page each.
+ */
+static vm_offset_t
+gpio_block(unsigned pin)
+{
+	static const struct { unsigned first, last; vm_offset_t base; } blocks[] = {
+		{ 0, 7, 0x03d00000 },   { 8, 20, 0x03900000 },  { 21, 30, 0x03500000 },
+		{ 31, 37, 0x03900000 }, { 38, 38, 0x03d00000 }, { 39, 42, 0x03900000 },
+		{ 43, 50, 0x03500000 }, { 51, 82, 0x03d00000 }, { 83, 86, 0x03900000 },
+		{ 87, 87, 0x03500000 }, { 88, 97, 0x03900000 }, { 98, 101, 0x03d00000 },
+		{ 102, 104, 0x03900000 }, { 105, 113, 0x03100000 }, { 114, 124, 0x03d00000 },
+		{ 125, 125, 0x03100000 }, { 126, 154, 0x03d00000 }, { 155, 168, 0x03100000 },
+		{ 169, 174, 0x03900000 },
+	};
+
+	for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+		if (pin >= blocks[i].first && pin <= blocks[i].last) {
+			return blocks[i].base;
+		}
+	}
+	return 0x03d00000;
+}
+
+#define GPIO_PAGES              16
+static struct { unsigned pin; vm_offset_t va; } gpio_pages[GPIO_PAGES];
+static unsigned gpio_pages_used;
+
+static vm_offset_t
+gpio_page(unsigned pin)
+{
+	for (unsigned i = 0; i < gpio_pages_used; i++) {
+		if (gpio_pages[i].pin == pin) {
+			return gpio_pages[i].va;
+		}
+	}
+	if (gpio_pages_used == GPIO_PAGES) {
+		return 0;
+	}
+	vm_offset_t va = ml_io_map(gpio_block(pin) + 0x1000UL * pin, 0x1000);
+
+	if (va == 0) {
+		say("camera: cannot map the registers of GPIO %u\n", pin);
+		return 0;
+	}
+	gpio_pages[gpio_pages_used].pin = pin;
+	gpio_pages[gpio_pages_used].va = va;
+	gpio_pages_used++;
+	return va;
+}
+
+#define GPIO_CFG(n)             (gpio_page(n))                  /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+#define GPIO_IO(n)              (gpio_page(n) + 4)              /* bit 0 in, bit 1 out */
 #define CFG_PULL_UP             3
 #define CFG_OUTPUT              (1u << 9)
 #define CFG_FUNCTION(f)         ((uint32_t)(f) << 2)
@@ -169,8 +223,6 @@ give_up(const char *why)
 
 #define PIN_PMIC_SDA            4       /* the serial engine 1's I2C: the PM8008i */
 #define PIN_PMIC_SCL            5
-
-static vm_offset_t tlmm;
 
 /*
  * The four sensors, as Android's device tree has them (cam-sensor2 the macro, cam-sensor0 the wide,
@@ -202,6 +254,11 @@ struct sensor_hw {
 	uint8_t         pattern_bayer;  /* ... and its own colour bars' (its module file's "tpgon") */
 	const char *    chip;           /* for the frames' header */
 	uint16_t        gain_unity, gain_max;   /* the analog gain register's 1x, and the most it is given */
+	bool            rpmh;           /* its supplies are voted for through RPMh (vayu), not the PM8008i's */
+	const char *    rpmh_vana;      /* the RPMh resource that feeds this sensor's VANA (vayu) */
+	uint16_t        rpmh_vana_mv;   /* ... at the device tree's set point */
+	uint16_t        rpmh_custom2_mv;/* cam_v_custom2 (the PM8150L's BoB), 0: this sensor has none */
+	uint16_t        vdig_gpio;      /* the pin that switches VDIG (the device tree's gpio-vdig), 0: none */
 };
 enum {
 	REGS_OV_PAGED,                  /* OmniVision, 8-bit registers in pages (0xfd): exposure 0x0e/0x0f, gain 0x22, VTS 0x14/0x15 */
@@ -238,6 +295,17 @@ static const struct sensor_hw sensors[] = {
 		.vana = { SUPPLY_LDO, 4, 2800, 0, 0 }, .vdig = { SUPPLY_GPIO, 0, 1200, 108, 135 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
 		.csiphy = 3, .phy_cbcr = 0xe138, .timer_cmd = 0xe11c, .timer_cbcr = 0xe134, .regs = REGS_SMIA, .bayer = 1,
 		.pattern_bayer = 2, .chip = "S5K4H7", .gain_unity = 32, .gain_max = 0x200,
+	},
+	{       /* vayu's main (wide) camera: IMX582, CCI 0 master 1 (GPIO 19/20: cam_cci0's second pair), reset GPIO 30,
+		 * MCLK1 (GPIO 14), csiphy 1; vayu-sm8150-camera-sensor-mtp.dtsi: VIO = PM8150L L1 1.8 V,
+		 * VANA = PM8150 S5 1.904 V, VDIG = PM8150L S8 1.352 V switched by GPIO 59 (gpio-vdig),
+		 * cam_v_custom2 = PM8150L BoB 3.008 V */
+		.name = "main (IMX582)", .tab = "camera-imx582.tab", .bus_name = "CCI 0 master 1", .sda = 19, .scl = 20, .reset = 30,
+		.mclk_cmd = 0x5024, .mclk_cbcr = 0x503c, .mclk_pin = 14,
+		.vana = { SUPPLY_NONE, 0, 0, 0, 0 }, .vdig = { SUPPLY_NONE, 0, 0, 0, 0 }, .vio = { SUPPLY_NONE, 0, 0, 0, 0 },
+		.csiphy = 1, .phy_cbcr = 0x6044, .timer_cmd = 0x6028, .timer_cbcr = 0x6040, .regs = REGS_SMIA, .bayer = 0,
+		.pattern_bayer = 0, .chip = "IMX582", .gain_unity = 32, .gain_max = 0x800, .rpmh = true,
+		.rpmh_vana = "smpa5", .rpmh_vana_mv = 1904, .rpmh_custom2_mv = 3008, .vdig_gpio = 59,
 	},
 };
 static const struct sensor_hw *hw = &sensors[0];
@@ -524,6 +592,216 @@ unlock(void)
 	if (!leaving) {
 		redwood_spmi_unlock();
 	}
+}
+
+/* ---- the PM8150 and PM8150L (vayu's camera rails) ------------------------------------------------- */
+
+/*
+ * On vayu the camera's supplies are not the PM8008i's LDOs (redwood's) but two PMICs' regulators:
+ * cam_vio = PM8150L LDO1, cam_vdig = PM8150L SMPS8, cam_vana = PM8150 SMPS5. They are reached over
+ * SPMI through the arbiter (as vayu_buttons.c does): a peripheral's id is (slave << 8) | (its 16-bit
+ * register base >> 8), and a register is the base's low byte.
+ */
+#define PM8150_SLAVE            0
+#define PM8150L_SLAVE           5
+
+static uint16_t
+spmi_channel(uint16_t id)
+{
+	for (uint32_t n = 0; n < ARB_MAX_CHANNELS; n++) {
+		uint32_t map = rd(arb_core + ARB_CHANNEL(n));
+
+		if (map != 0 && ((map >> 8) & 0xfff) == id) {
+			return (uint16_t)n;
+		}
+	}
+	return 0xffff;
+}
+
+static bool
+spmi_read8(uint16_t channel, uint8_t reg, uint8_t *value)
+{
+	vm_offset_t ch = arb_observer + 0x80UL * channel;       /* (ARB_SYSTEM is 0) */
+	const char *problem;
+
+	lock();
+	wr(ch + CHANNEL_COMMAND, COMMAND_READ | (uint32_t)reg << 4);
+	problem = wait_done(ch);
+	*value = (uint8_t)rd(ch + OBSERVER_DATA0);
+	unlock();
+	return problem == NULL;
+}
+
+static bool
+spmi_write8(uint16_t channel, uint8_t reg, uint8_t value)
+{
+	vm_offset_t ch = ml_io_map(ARB_CHNLS_PHYS + 0x10000UL * channel, 0x1000);
+	const char *problem;
+
+	if (ch == 0) {
+		return false;
+	}
+	lock();
+	wr(ch + CHANNEL_WDATA0, value);
+	wr(ch + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
+	problem = wait_done(ch);
+	unlock();
+	return problem == NULL;
+}
+
+static void
+pmic_show(const char *what, uint16_t id)
+{
+	uint16_t channel = spmi_channel(id);
+	uint8_t status = 0, mode = 0, enable = 0, lo = 0, hi = 0;
+	bool ok;
+
+	if (channel == 0xffff) {
+		say("camera: %s: no channel of the arbiter (id %#x)\n", what, id);
+		return;
+	}
+	ok = spmi_read8(channel, 0x08, &status) && spmi_read8(channel, 0x45, &mode) &&
+	    spmi_read8(channel, 0x46, &enable) && spmi_read8(channel, 0x40, &lo) && spmi_read8(channel, 0x41, &hi);
+	say("camera: %s (id %#x, channel %u): %s; status %#04x ready %d; mode %#04x; enable %#04x%s; set point %u\n",
+	    what, id, channel, ok ? "answered" : "did not answer", status, (status >> 7) & 1, mode, enable,
+	    (enable & 0x80) ? " (on)" : " (off)", (unsigned)lo | ((unsigned)hi << 8));
+}
+
+static void cmd_db_list(void);
+
+static void
+pmic_dump(void)
+{
+	cmd_db_list();
+	pmic_show("PM8150L LDO1 (the camera's VIO)", (PM8150L_SLAVE << 8) | 0x40);
+	pmic_show("PM8150L SMPS8 (the camera's VDIG)", (PM8150L_SLAVE << 8) | 0x1b);
+	pmic_show("PM8150 SMPS5 (the camera's VANA)", (PM8150_SLAVE << 8) | 0x18);
+	pmic_show("PM8150L SMPS5", (PM8150L_SLAVE << 8) | 0x18);
+	pmic_show("PM8150L LDO2", (PM8150L_SLAVE << 8) | 0x41);
+
+	/* every SMPS and LDO block the arbiter has, and whose it is */
+	for (uint32_t n = 0; n < ARB_MAX_CHANNELS; n++) {
+		uint32_t map = rd(arb_core + ARB_CHANNEL(n)), id, owner, periph;
+
+		if (map == 0) {
+			continue;
+		}
+		id = (map >> 8) & 0xfff;
+		periph = id & 0xff;
+		if ((periph >= 0x14 && periph <= 0x1b) || (periph >= 0x40 && periph <= 0x47)) {
+			owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
+			say("camera: arbiter channel %u: slave %u, peripheral %#04x (%s), owner %u%s\n", n, id >> 8, periph << 8,
+			    (periph >= 0x14 && periph <= 0x1b) ? "SMPS" : "LDO", owner, owner == ARB_SYSTEM ? " (ours)" : "");
+		}
+	}
+	/* a block of the SMPS8's registers, to see how its set point is kept */
+	uint16_t channel = spmi_channel((PM8150L_SLAVE << 8) | 0x1b);
+
+	if (channel != 0xffff) {
+		char line[200];
+		int at = 0;
+		for (unsigned reg = 0x38; reg <= 0x4f; reg++) {
+			uint8_t v = 0;
+			(void)spmi_read8(channel, (uint8_t)reg, &v);
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x:%02x", reg, v);
+		}
+		say("camera: PM8150L SMPS8 registers%s\n", line);
+	}
+}
+
+/* Set a regulator's voltage (the 16-bit set point is in mV) and turn it on. */
+static uint32_t rpmh_resource(const char *name, uint16_t *levels, unsigned max, unsigned *count);
+static bool rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values);
+static void ensure_rsc(void);
+
+/* A regulator of the PM8150/PM8150L through RPMh (as the lens motor's L9C below): voltage in mV,
+ * then the mode, then on or off. The resource names are the cmd-db's: ldoc1 is the PM8150L's LDO1
+ * (vayu's cam_vio), smpc8 its SMPS8 (cam_vdig), smpa5 the PM8150's SMPS5 (cam_vana). */
+static bool
+rpmh_rail(const char *name, uint16_t mv, bool on)
+{
+	uint16_t levels[16];
+	unsigned count = 0;
+	uint32_t base, addresses[3], values[3];
+	bool done = false;
+
+	ensure_rsc();
+	base = rpmh_resource(name, levels, 16, &count);
+	if (base == 0) {
+		say("camera: RPMh has no %s (a camera rail)\n", name);
+		return false;
+	}
+	if (count != 0) {
+		char line[160];
+		int at = 0;
+
+		for (unsigned l = 0; l < count && l < 12; l++) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %u", levels[l]);
+		}
+		say("camera: RPMh %s's levels (%u):%s\n", name, count, line);
+	}
+	addresses[0] = base + 0;
+	values[0] = mv;
+	addresses[1] = base + 8;
+	/* The PWM (high power) setting differs by regulator type: PMIC4/PMIC5 SMPS and LDOs take 7,
+	 * a PMIC4 BoB takes 3 (rpmh-regulator.c: RPMH_REGULATOR_MODE_PMIC4_BOB_PWM). */
+	values[1] = strncmp(name, "bob", 3) == 0 ? 3 : 7;
+	addresses[2] = base + 4;
+	values[2] = on ? 1 : 0;
+	for (int go = 0; go < 3 && !done; go++) {
+		if (go != 0) {
+			wait_ms(3);
+		}
+		done = on ? rpmh_write(3, addresses, values) : rpmh_write(1, &addresses[2], &values[2]);
+	}
+	say("camera: RPMh %s (%#x): %u mV, mode %u, %s: %s\n", name, base, mv, values[1], on ? "on" : "off",
+	    done ? "done" : "NO ANSWER");
+	return done;
+}
+
+static uint32_t found_vdig_cfg, found_vdig_io;
+static bool vdig_gpio_switched;
+
+static bool
+pmic_camera_up(void)
+{
+	bool ok = true;
+	uint32_t was = rd(GPIO_IO(94));
+
+	/* vayu-sm8150-camera-sensor-mtp.dtsi, the main (IMX582) node: cam_v_custom2 = PM8150L BoB
+	 * 3.008 V, cam_vana = PM8150 S5 1.904 V, cam_vdig = PM8150L S8 1.352 V (switched by GPIO 59),
+	 * cam_vio = PM8150L L1 1.8 V.  That is the module file's power-setting order too. */
+	ok &= rpmh_rail("ldoc1", 1800, true);   /* VIO  (PM8150L LDO1) */
+	if (hw->rpmh_vana != NULL) {
+		ok &= rpmh_rail(hw->rpmh_vana, hw->rpmh_vana_mv, true);   /* VANA (the device tree's) */
+	} else if (!rpmh_rail("smpa5", 2800, true)) {
+		if (!rpmh_rail("smpc5", 2800, true)) {
+			if (!rpmh_rail("bobc1", 2800, true)) {
+				ok = false;
+			}
+		}
+	}
+	ok &= rpmh_rail("smpc8", 1352, true);   /* VDIG (PM8150L SMPS8) */
+	if (hw->rpmh_custom2_mv != 0) {
+		ok &= rpmh_rail("bobc1", hw->rpmh_custom2_mv, true);      /* cam_v_custom2 (PM8150L BoB) */
+	}
+	wait_ms(2);
+	if (hw->vdig_gpio != 0) {
+		/* the VDIG switch: GPIO 59 high (vayu-pinctrl: cam_sensor_active_rear) */
+		found_vdig_cfg = rd(GPIO_CFG(hw->vdig_gpio));
+		found_vdig_io = rd(GPIO_IO(hw->vdig_gpio));
+		vdig_gpio_switched = true;
+		wr(GPIO_CFG(hw->vdig_gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		wr(GPIO_IO(hw->vdig_gpio), 2);
+		say("camera: gpio%u (the VDIG switch): io was %#x, is %#x; cfg %#x\n", hw->vdig_gpio, found_vdig_io,
+		    rd(GPIO_IO(hw->vdig_gpio)), rd(GPIO_CFG(hw->vdig_gpio)));
+	} else {
+		/* the VANA switch: GPIO 94 high (vayu-pinctrl: cam_sensor_active_rear_aux/iris/macro) */
+		wr(GPIO_CFG(94), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		wr(GPIO_IO(94), 2);
+		say("camera: gpio94 (the VANA switch): io was %#x, is %#x; cfg %#x\n", was, rd(GPIO_IO(94)), rd(GPIO_CFG(94)));
+	}
+	return ok;
 }
 
 static const char *
@@ -831,7 +1109,7 @@ ldo_off(unsigned n)
 #define MCLK_N                  (hw->mclk_cmd + 12)
 #define MCLK_D                  (hw->mclk_cmd + 16)
 #define MCLK_CBCR               (hw->mclk_cbcr)         /* [0] enable, [31] the clock is off */
-#define TITAN_TOP_GDSCR         0xc194          /* [0] collapse, [11] keep the registers, [31] on */
+#define TITAN_TOP_GDSCR         (hw->rpmh ? 0xc1bc : 0xc194)    /* [0] collapse, [11] keep the registers, [31] on: vayu's is 0xc1bc */
 #define CBCR_OFF                (1u << 31)
 #define CMD_UPDATE              1u
 #define GDSC_COLLAPSE           1u
@@ -862,10 +1140,25 @@ static bool gdsc_switched, mclk_switched, pll2_switched;
 static void
 show_clocks(void)
 {
-	say("camera: GCC: camera AHB %#x, camera XO %#x\n", rd(gcc + GCC_CAMERA_AHB_CBCR), rd(gcc + GCC_CAMERA_XO_CBCR));
-	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + TITAN_TOP_GDSCR),
-	    rd(camcc + MCLK_CMD_RCGR), rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D),
-	    rd(camcc + MCLK_CBCR));
+	uint32_t clk_stage = 99;
+
+	(void)PE_parse_boot_argn("cam_look", &clk_stage, sizeof(clk_stage));
+	say("camera: instr: show_clocks, the GCC reads are skipped (their offsets are redwood's, not SM8150's)\n");
+	if (clk_stage == 20) {
+		say("camera: look stage 20: stopping before CAMCC\n");
+		return;
+	}
+	say("camera: instr: show_clocks, reading CAMCC\n");
+	uint32_t gdsc = rd(camcc + TITAN_TOP_GDSCR);
+	if (clk_stage == 21) {
+		say("camera: look stage 21: GDSC %#x, stopping before the MCLK registers\n", gdsc);
+		return;
+	}
+	uint32_t cmd = rd(camcc + MCLK_CMD_RCGR), cfg = rd(camcc + MCLK_CFG_RCGR),
+	    m = rd(camcc + MCLK_M), n = rd(camcc + MCLK_N), d = rd(camcc + MCLK_D), cbcr = rd(camcc + MCLK_CBCR);
+
+	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", gdsc,
+	    cmd, cfg, m, n, d, cbcr);
 }
 
 /* camcc's registers: only these, each read back (an RCG's update bit and a GDSC's status by waiting for them) */
@@ -1102,12 +1395,20 @@ select_sensor(unsigned i)
 static const uint8_t *ctab_power, *ctab_tables;
 static uint64_t ctab_size;
 
+/* Generated by tools/camsensor_v131.py (see out/camrecover/camera-imx582.tab). */
+#include "camera_imx582_tab.h"
+
 static bool
 ctab_load(void)
 {
 	const uint8_t *at, *end;
 
 	ctab = (const struct ctab_head *)redwood_wifi_file(hw->tab, &ctab_size);
+	if (ctab == NULL && strcmp(hw->tab, "camera-imx582.tab") == 0) {
+		/* (vayu bring-up: the table is in the kernel until it is in the small image's fw/) */
+		ctab = (const struct ctab_head *)camera_imx582_tab;
+		ctab_size = camera_imx582_tab_size;
+	}
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
 	    ctab->modes > 16) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
@@ -1230,6 +1531,7 @@ power_step(const struct ctab_entry *e, bool up)
 {
 	const struct supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig : e->address == 3 ? &hw->vio : NULL;
 
+	say("camera: power step %u <- %u, then %u us\n", e->address, e->data, e->delay_us);
 	switch (e->address) {
 	case 8:
 		reset_driven = true;
@@ -1267,6 +1569,7 @@ power_step(const struct ctab_entry *e, bool up)
 		return false;
 	}
 	sensor_delay(e->delay_us);
+	say("camera: power step %u done\n", e->address);
 	return true;
 }
 
@@ -1275,7 +1578,7 @@ static void
 power_down(void)
 {
 	bool was = powered || mclk_switched || gdsc_switched || reset_driven || chip_enable_switched || pgpio_changed ||
-	    vana_gpio_switched;
+	    vana_gpio_switched || vdig_gpio_switched;
 	uint32_t count = 0;
 	const struct ctab_entry *e = ctab != NULL ? ctab_block(ctab_power, 2, "pwrdn", &count) : NULL;
 
@@ -1333,6 +1636,14 @@ power_down(void)
 		wr(GPIO_IO(hw->reset), found_reset_io & 2);
 		wr(GPIO_CFG(hw->reset), found_reset_cfg);
 		reset_driven = false;
+	}
+	if (vdig_gpio_switched) {
+		wr(GPIO_IO(hw->vdig_gpio), 0);
+		spin_us(10);
+		wr(GPIO_IO(hw->vdig_gpio), found_vdig_io & 2);
+		wr(GPIO_CFG(hw->vdig_gpio), found_vdig_cfg);
+		vdig_gpio_switched = false;
+		say("camera: gpio%u (the VDIG switch) back as it was found\n", hw->vdig_gpio);
 	}
 	powered = false;
 	if (pm8008_retries != 0) {
@@ -1401,7 +1712,11 @@ power_up(void)
 		return false;
 	}
 	powered = true;
-	if (!pm8008_up()) {
+	if (hw->rpmh) {
+		if (!pmic_camera_up()) {
+			return false;
+		}
+	} else if (!pm8008_up()) {
 		return false;
 	}
 	for (uint32_t i = 0; i < count; i++) {
@@ -1496,7 +1811,7 @@ healthy(void)
  * regulators (PM8350C S2 and S10); what the SMMU has for the IFEs' streams (dt: 0x800 and 0xc00 with
  * the mask 0x4e0); camcc's PLL0 and PLL6.
  */
-#define CMD_DB_PHYS             0x80860000UL
+#define CMD_DB_PHYS             0x85f20000UL    /* vayu: reserved-memory aop_cmd_db@85f20000 (redwood's is 0x80860000) */
 #define CMD_DB_SIZE             0x20000UL
 #define RSC_PHYS                0x18220000UL    /* DRV 2's (dt: rsc@18200000, drv-id 2) */
 #define RSC_TCS_BASE            0xd00
@@ -1527,6 +1842,15 @@ struct cmd_db_entry {
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 static const struct cmd_db_header *cmd_db;
 static vm_offset_t rsc;
+
+/* (the sequencer's registers, mapped before the first vote: the power rails are voted before look_around()) */
+static void
+ensure_rsc(void)
+{
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PHYS, 0x10000);
+	}
+}
 
 /* RPMh's address for a resource, and its levels (as many as `max'); 0: not there. */
 static uint32_t
@@ -1570,6 +1894,32 @@ rpmh_resource(const char *name, uint16_t *levels, unsigned max, unsigned *count)
 		}
 	}
 	return 0;
+}
+
+/* Every resource the cmd-db names (the names an RPMh vote's address is found by), said out. */
+static void
+cmd_db_list(void)
+{
+	uint16_t levels[16];
+	unsigned count = 0;
+
+	(void)rpmh_resource("ldo1", levels, 16, &count);
+	if (cmd_db == NULL) {
+		say("camera: no cmd-db\n");
+		return;
+	}
+	for (unsigned s = 0; s < 8; s++) {
+		const struct cmd_db_slave *slave = &cmd_db->slave[s];
+		const struct cmd_db_entry *entry;
+
+		if (slave->id == 0 || slave->count > 512) {
+			continue;
+		}
+		entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+		for (unsigned i = 0; i < slave->count && i < 160; i++) {
+			say("camera: cmd-db slave %u: '%s' at %#x\n", s, entry[i].id, entry[i].address);
+		}
+	}
 }
 
 static void
@@ -1648,8 +1998,8 @@ show_smps(const char *what, uint16_t id)
 #define SMMU_IDR1               0x024
 #define SMMU_SMR(n)             (0x800 + 4 * (n))       /* bit 31 valid, [30:16] mask, [14:0] stream */
 #define SMMU_S2CR(n)            (0xc00 + 4 * (n))       /* [17:16] 0 translate 1 bypass 2 fault, [7:0] context */
-#define IFE_STREAM              0x800                   /* dt: msm_cam_smmu_ife, iommus 0x800.. 0xce0, mask 0x4e0 */
-#define IFE_STREAM_MASK         0x4e0
+#define IFE_STREAM              (hw->rpmh ? 0x840 : 0x800)      /* dt: msm_cam_smmu_ife; vayu's streams 0x840..0xe60, mask 0x620 */
+#define IFE_STREAM_MASK         (hw->rpmh ? 0x620 : 0x4e0)
 
 static vm_offset_t smmu;
 
@@ -1946,9 +2296,30 @@ static struct branch branches[] = {
 	{ "ife_lite_0_csid", false, 0xc038 }, { "ife_lite_0_cphy_rx", false, 0xc040 }, { "ife_lite_0", false, 0xc01c },
 };
 
+/*
+ * SM8150 (vayu) numbers its CAMCC and GCC clocks differently from Redwood: camnoc_axi is at
+ * 0xc170/0xc18c, cpas_ahb at 0xc168, and the two GCC camera AXI branches at 0xb030/0xb034
+ * (drivers/clk/qcom/camcc-sm8150.c, gcc-sm8150.c).  The Redwood offsets (0xc124, 0xc140,
+ * 0xc11c, 0x26010, 0x2601c) write somewhere else on this SoC -- reading GCC at 0x26010 stops
+ * the bus -- so they are replaced here for the RPMh (vayu) sensors.
+ */
+static void
+clocks_vayu_offsets(void)
+{
+	if (!hw->rpmh) {
+		return;
+	}
+	rcgs[1].cmd = 0xc170;           /* cam_cc_camnoc_axi_clk_src */
+	branches[0].cbcr = 0xb030;      /* gcc_camera_hf_axi_clk */
+	branches[1].cbcr = 0xb034;      /* gcc_camera_sf_axi_clk */
+	branches[2].cbcr = 0xc168;      /* cam_cc_cpas_ahb_clk */
+	branches[3].cbcr = 0xc18c;      /* cam_cc_camnoc_axi_clk */
+}
+
 static bool
 clocks_up(void)
 {
+	clocks_vayu_offsets();
 	/* (the sensor's CSIPHY: its own branch and timer) */
 	rcgs[3].cmd = hw->timer_cmd;
 	branches[4].cbcr = hw->phy_cbcr;
@@ -2291,7 +2662,7 @@ smmu_down(void)
 
 #define CSID_PHYS               0x0acc8000UL
 #define IFE_PHYS                0x0acc4000UL
-#define CSIPHY_PHYS(n)          (0x0ace0000UL + 0x2000UL * (n))
+#define CSIPHY_PHYS(n)          (hw->rpmh ? 0x0ac65000UL + 0x1000UL * (n) : 0x0ace0000UL + 0x2000UL * (n))
 
 #define CSID_HW_VERSION         0x000
 #define CSID_RST_STROBES        0x010
@@ -2675,17 +3046,37 @@ capture_tpg(void)
 static bool
 sensor_table(const char *name)
 {
-	uint32_t count;
+	uint32_t count, trace = 0, stop = 0, dry = 0;
 	const struct ctab_entry *e = ctab_find(name, &count);
+	char only[16] = "", skip[16] = "";
 
 	if (e == NULL) {
 		say("camera: the tables have no \"%s\"\n", name);
 		return false;
 	}
+	/* cam_skip=resN: write nothing of that table (a bisection aid) */
+	if (PE_parse_boot_argn("cam_skip", skip, sizeof(skip)) && skip[0] != '\0' && strcmp(skip, name) == 0) {
+		say("camera: the sensor's \"%s\" is skipped (cam_skip)\n", name);
+		return true;
+	}
+	(void)PE_parse_boot_argn("cam_trace", &trace, sizeof(trace));
+	(void)PE_parse_boot_argn("cam_break", &stop, sizeof(stop));
+	(void)PE_parse_boot_argn("cam_dry", &dry, sizeof(dry));   /* the tables' order without the I2C */
+	/* cam_break stops every table at that index; cam_break_name=res3 limits it to that one */
+	if (PE_parse_boot_argn("cam_break_name", only, sizeof(only)) && only[0] != '\0' && strcmp(only, name) != 0) {
+		stop = 0;
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		uint8_t out[4];
 		unsigned n = 0;
 
+		if (stop != 0 && i >= stop) {
+			say("camera: \"%s\": stopping after %u writes\n", name, i);
+			return true;
+		}
+		if (trace) {
+			say("camera: \"%s\" %u/%u: %#x <- %#x\n", name, i, count, e[i].address, e[i].data);
+		}
 		if (e[i].operation != 0 || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
 			say("camera: \"%s\" %u: an operation not known here (%u, %u/%u bytes)\n", name, i, e[i].operation, e[i].address_bytes,
 			    e[i].data_bytes);
@@ -2700,7 +3091,7 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+		if (!dry && (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0))) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
 			give_up("a sensor write nobody acknowledged");
 			return false;
@@ -3122,9 +3513,16 @@ capture_sensor(void)
 	char res[8];
 	uint64_t rate;
 
+	uint32_t step = 0;
+
+	(void)PE_parse_boot_argn("cam_step", &step, sizeof(step));
+	say("camera: instr: capture_sensor, start (ctab_load), step %u\n", step);
 	if (!ctab_load()) {
+		say("camera: instr: capture_sensor: ctab_load failed\n");
 		return;
 	}
+	say("camera: instr: capture_sensor: ctab loaded, modes %u\n", ctab->modes);
+	if (step == 1) { say("camera: step 1 done\n"); return; }
 	/* the mode: cam_mode=N, or the one with the fewest pixels */
 	if (!PE_parse_boot_argn("cam_mode", &mode_n, sizeof(mode_n)) || mode_n >= ctab->modes) {
 		mode_n = 0;
@@ -3155,15 +3553,49 @@ capture_sensor(void)
 	if (!frames_alloc(width, height, stride, 1)) {
 		return;
 	}
-	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(res) || !healthy() ||
-	    !titan_up() || !smmu_up() || !csid_reset() ||
-	    !csid_config((int)hw->csiphy, mode->lanes, ctab->lane_assign & ((1u << (4 * mode->lanes)) - 1), 0, width, height,
-	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height) ||
-	    !csiphy_up(mode->lanes, mode->cphy != 0, ctab->lane_assign, settle, rate)) {
+	if (step == 2) { say("camera: step 2 done\n"); return; }
+	say("camera: instr: capture_sensor: power_up\n");
+	if (!power_up()) { say("camera: instr: capture: power_up failed\n"); return; }
+	if (step == 3) { say("camera: step 3 done\n"); return; }
+	say("camera: instr: capture_sensor: healthy\n");
+	if (!healthy()) { say("camera: instr: capture: healthy failed\n"); return; }
+	say("camera: instr: capture_sensor: read_chip_id\n");
+	if (!read_chip_id()) { say("camera: instr: capture: read_chip_id failed\n"); return; }
+	if (step == 4) { say("camera: step 4 done\n"); return; }
+	say("camera: instr: capture_sensor: table init\n");
+	if (!sensor_table("init")) { say("camera: instr: capture: table init failed\n"); return; }
+	if (step == 5) { say("camera: step 5 done\n"); return; }
+	say("camera: instr: capture_sensor: table %s\n", res);
+	if (!sensor_table(res)) { say("camera: instr: capture: table %s failed\n", res); return; }
+	if (step == 6) { say("camera: step 6 done\n"); return; }
+	say("camera: instr: capture_sensor: healthy again\n");
+	if (!healthy()) { say("camera: instr: capture: healthy2 failed\n"); return; }
+	say("camera: instr: capture_sensor: titan_up\n");
+	if (!titan_up()) { say("camera: instr: capture: titan_up failed\n"); return; }
+	if (step == 7) { say("camera: step 7 done\n"); return; }
+	say("camera: instr: capture_sensor: smmu_up\n");
+	if (!smmu_up()) { say("camera: instr: capture: smmu_up failed\n"); return; }
+	if (step == 8) { say("camera: step 8 done\n"); return; }
+	say("camera: instr: capture_sensor: csid_reset\n");
+	if (!csid_reset()) { say("camera: instr: capture: csid_reset failed\n"); return; }
+	say("camera: instr: capture_sensor: csid_config\n");
+	if (step == 9) { say("camera: step 9 done\n"); return; }
+	if (!csid_config((int)hw->csiphy, mode->lanes, ctab->lane_assign & ((1u << (4 * mode->lanes)) - 1), 0, width, height,
+	    mode->cphy != 0)) { say("camera: instr: capture: csid_config failed\n"); return; }
+	say("camera: instr: capture_sensor: ife_config\n");
+	if (step == 10) { say("camera: step 10 done\n"); return; }
+	if (!ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height)) {
+		say("camera: instr: capture: ife_config failed\n"); return;
+	}
+	say("camera: instr: capture_sensor: csiphy_up\n");
+	if (step == 11) { say("camera: step 11 done\n"); return; }
+	if (!csiphy_up(mode->lanes, mode->cphy != 0, ctab->lane_assign, settle, rate)) {
+		say("camera: instr: capture: csiphy_up failed\n");
 		csiphy_down();
 		titan_down();
 		return;
 	}
+	say("camera: instr: capture_sensor: path configured\n");
 	show_paths("configured");
 	h = (struct cam_header *)frames;
 	(void)PE_parse_boot_argn("cam_pattern", &pattern, sizeof(pattern));
@@ -4010,6 +4442,26 @@ static bool
 ios_select(unsigned index, uint32_t mode_n)
 {
 	select_sensor(index);
+	if (fake) {
+		/* The fake stream never touches CSID/CSIPHY and must not depend on a vendor
+		 * RWCTAB02 extracted from Android.  Use a conservative 4:3 RAW10 mode that
+		 * matches the format expected by the iOS capture shim. */
+		static const struct ctab_mode fake_mode = {
+			.width = 1600, .height = 1200, .lanes = 2, .cphy = 0,
+			.pixel_clock = 192000000, .line_length = 2000, .frame_length = 1250,
+			.fps_milli = 30000, .data_type = RAW10_DT
+		};
+		ios_mode_n = 0;
+		ios_mode = &fake_mode;
+		ios_line_ns = (uint32_t)(1000000000000ull / ((uint64_t)ios_mode->fps_milli * ios_mode->frame_length));
+		ios_source = SOURCE_SENSOR;
+		ios_ask.lines = ios_mode->frame_length - EXPOSURE_MARGIN;
+		ios_ask.gain = 8 * GAIN_UNITY;
+		ios_ask.frame_lines = 0;
+		say("camera: fake mode: %ux%u, %u.%03u frames/s, no vendor table required\n",
+		    ios_mode->width, ios_mode->height, ios_mode->fps_milli / 1000, ios_mode->fps_milli % 1000);
+		return true;
+	}
 	if (!fake) {
 		find_pins();
 	}
@@ -4124,8 +4576,19 @@ static void
 look(void)
 {
 	uint8_t regs[5], type = 0, subtype = 0, sts = 0, revid[4] = { 0 }, enable = 0;
+	uint32_t look_stage = 99;
 
+	(void)PE_parse_boot_argn("cam_look", &look_stage, sizeof(look_stage));
+	say("camera: instr: look, entered (cam_look %u)\n", look_stage);
+	if (look_stage <= 1) {
+		say("camera: look stage 1: stopping before show_clocks\n");
+		return;
+	}
 	show_clocks();
+	if (look_stage <= 2 || (look_stage >= 20 && look_stage < 30)) {
+		say("camera: look stage 2: stopping before the pins\n");
+		return;
+	}
 	show_pin(PIN_PMIC_SDA, "the PM8008i's I2C data");
 	show_pin(PIN_PMIC_SCL, "the PM8008i's I2C clock");
 	show_pin(hw->mclk_pin, "the sensor's MCLK");
@@ -4134,6 +4597,10 @@ look(void)
 	show_pin(hw->reset, "the sensor's reset");
 	if (hw->vana.kind == SUPPLY_GPIO) {
 		show_pin(hw->vana.gpio, "the sensor's VANA switch");
+	}
+	if (look_stage <= 3) {
+		say("camera: look stage 3: stopping before the PM8350C's GPIO\n");
+		return;
 	}
 	if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
 	    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
@@ -4159,10 +4626,19 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	char which[16] = "";
 
 	(void)PE_parse_boot_argn("cam_after", &secs, sizeof(secs));
-	if (level == 5) {
+	say("camera: thread: entered (level %u, cam_after %u)\n", level, secs);
+	/* A real camera must be published before mediaserverd's one-time discovery.  The
+	 * fake camera is different: publishing it during bsd_init makes mediaserverd
+	 * build its capture graph while the display is still starting, which can block
+	 * the presenter.  Its node is therefore deliberately made after cam_after. */
+	if (level == 5 && !fake) {
 		camdev_make();
 	}
-	select_sensor(level == 5 ? 1 : 0);
+	/* iOS sessions are wired to vayu's IMX582 (sensor 4).  Sensor 1 is the
+	 * legacy S5KHM2SD path used only by explicit cam_sensor=wide diagnostics;
+	 * selecting it here made mediaserverd enumerate cameras but receive zero
+	 * frames because the userland shim immediately requested sensor 4. */
+	select_sensor(level == 5 ? 4 : 0);
 	if (PE_parse_boot_arg_str("cam_sensor", which, sizeof(which))) {
 		for (unsigned i = 0; i < sizeof(sensors) / sizeof(sensors[0]); i++) {
 			if (strncmp(which, sensors[i].name, strlen(which)) == 0 && (sensors[i].name[strlen(which)] == ' ' ||
@@ -4172,6 +4648,15 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	if (fake) {
+		if (secs != 0) {
+			say("camera: cam=5 cam_fake=1: waiting %u s before publishing the camera\n", secs);
+			wait_ms(secs * 1000);
+		}
+		camdev_make();
+		if (!camdev_made) {
+			say("camera: cam=5 cam_fake=1: could not publish /dev/redwood-camera\n");
+			thread_terminate(current_thread());
+		}
 		say("camera: cam=5 cam_fake=1: the %s camera's frames for iOS are a chart made here; nothing of the phone is touched\n",
 		    hw->name);
 		serve_ios();
@@ -4179,7 +4664,7 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	wait_ms(secs * 1000);           /* (the system up first: nothing else is on these buses then) */
-	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	say("camera: thread: start, level %u, cam_after %u, sensor %s, tab %s\n", level, secs, hw->name, hw->tab);
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
@@ -4189,10 +4674,56 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	    level == 4 ? ": its frames through its CSIPHY and RDI 0 into memory" :
 	    level == 3 ? ": the CSID's test pattern through RDI 0 into memory" :
 	    level == 2 ? ": powered up, its chip ID read, powered down" : ": a look, reading only");
+	say("camera: instr: maps gcc %#lx camcc %#lx arb %#lx %#lx %#lx (pins are mapped one page at a time)\n",
+	    (unsigned long)gcc, (unsigned long)camcc, (unsigned long)arb_core, (unsigned long)arb_cnfg,
+	    (unsigned long)arb_observer);
+	uint32_t pmic_only = 0;
+
+	if (PE_parse_boot_argn("cam_pmic", &pmic_only, sizeof(pmic_only)) && pmic_only != 0) {
+		pmic_dump();
+		if (pmic_only >= 2) {
+			if (pmic_camera_up()) {
+				say("camera: all three rails are on\n");
+			} else {
+				say("camera: a rail did not come on\n");
+			}
+			pmic_dump();
+		}
+		say("camera: the PMIC registers have been read; nothing else is done\n");
+		thread_terminate(current_thread());
+	}
+	say("camera: instr: pgpio_find, start\n");
 	pgpio_find();
+	say("camera: instr: pgpio_find, done (found %d, channel %u, writable %d)\n", pgpio_found ? 1 : 0,
+	    pgpio_channel, pgpio_writable ? 1 : 0);
+	uint32_t stage = 99;
+
+	(void)PE_parse_boot_argn("cam_stage", &stage, sizeof(stage));
+	if (stage <= 2) {
+		say("camera: stage %u: stopping before find_pins\n", stage);
+		thread_terminate(current_thread());
+	}
 	find_pins();
+	say("camera: instr: find_pins, done (reset cfg %#x io %#x, mclk cfg %#x)\n", found_reset_cfg, found_reset_io,
+	    found_mclk_cfg);
+	if (stage <= 3) {
+		say("camera: stage %u: stopping before look\n", stage);
+		thread_terminate(current_thread());
+	}
+	say("camera: instr: look, start\n");
 	look();
+	say("camera: instr: look, done\n");
+	if (stage <= 4) {
+		say("camera: stage %u: stopping before look_around\n", stage);
+		thread_terminate(current_thread());
+	}
+	say("camera: instr: look_around, start\n");
 	look_around();
+	say("camera: instr: look_around, done\n");
+	if (stage <= 5) {
+		say("camera: stage %u: stopping before the capture\n", stage);
+		thread_terminate(current_thread());
+	}
 	if (level == 3) {
 		capture_tpg();
 		power_down();
@@ -4209,6 +4740,10 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 			show_ldos();
 		}
 		power_down();
+		if (stage <= 6) {
+			say("camera: stage %u: stopping before look\n", stage);
+			thread_terminate(current_thread());
+		}
 		look();
 	}
 	say("camera: done\n");
@@ -4253,7 +4788,7 @@ redwood_camera_init(void)
 void
 redwood_camera_quiesce(void)
 {
-	if (level < 2 || tlmm == 0) {
+	if (level < 2) {
 		return;
 	}
 	leaving = true;

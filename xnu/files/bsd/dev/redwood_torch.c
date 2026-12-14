@@ -68,6 +68,8 @@ extern void loader_log_putc(char c);
 static uint32_t level;
 static bool broken, leaving;
 
+static void start_worker(void);
+
 static int say(const char *format, ...) __printflike(1, 2);
 
 /* every line to the loader's log as well (and to the console when that may be written) */
@@ -139,6 +141,46 @@ spin_us(uint32_t us)
 	}
 }
 
+/*
+ * The generic delays spin on mach_absolute_time, which does not advance here (see
+ * vayu_touch.c): a delay long enough to matter is taken from the architectural counter.
+ */
+static void
+wait_seconds(uint32_t seconds)
+{
+	uint64_t start, now, freq, ticks;
+
+	if (seconds == 0) {
+		return;
+	}
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	ticks = (uint64_t)seconds * (freq ? freq : 19200000UL);
+	do {
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+		extern void thread_yield_to_preemption(void);
+		thread_yield_to_preemption();
+	} while (now - start < ticks);
+}
+
+static void
+sleep_ms(uint32_t ms)
+{
+	uint64_t start, now, freq, ticks;
+
+	if (ms == 0) {
+		return;
+	}
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	ticks = (uint64_t)ms * (freq ? freq : 19200000UL) / 1000;
+	do {
+		extern void thread_yield_to_preemption(void);
+		thread_yield_to_preemption();
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+	} while (now - start < ticks);
+}
+
 static void
 wait_ms(uint32_t ms)
 {
@@ -189,8 +231,9 @@ struct peripheral {
 	bool            found, writable;
 	vm_offset_t     write;          /* its write channel, mapped (only the flash module's) */
 };
-static struct peripheral flash = { .name = "the PM8350C's flash LED module", .id = 0x2ee };
-static struct peripheral alarm = { .name = "the PM8350C's temperature alarm", .id = 0x20a };
+/* vayu: PM8150L, USID 5, qcom,leds@d300; the redwood arbiter transport is shared. */
+static struct peripheral flash = { .name = "the PM8150L's flash LED module", .id = 0x5d3 };
+static struct peripheral alarm = { .name = "the PM8150L's temperature alarm", .id = 0x524 };
 
 static vm_offset_t arb_core, arb_cnfg, arb_observer;
 static uint8_t alarm_subtype;
@@ -215,13 +258,33 @@ unlock(void)
 static const char *
 wait_done(vm_offset_t channel)
 {
-	uint64_t start = mach_absolute_time(), interval;
+	uint64_t start, freq, ticks;
 	uint32_t status;
 
-	nanoseconds_to_absolutetime(TRANSFER_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	/* mach_absolute_time does not advance here (see vayu_touch.c): the timeout is the counter's */
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	ticks = (freq ? freq : 19200000UL) * TRANSFER_TIMEOUT_US / 1000000UL;
+	if (ticks == 0) {
+		ticks = 1;
+	}
 	do {
 		status = rd(channel + CHANNEL_STATUS);
-	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
+		if ((status & STATUS_DONE) != 0) {
+			break;
+		}
+		{
+			uint64_t now;
+
+			__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+			if (now - start >= ticks) {
+				break;
+			}
+		}
+	} while (1);
+	if (!(status & STATUS_DONE)) {
+		say("torch: the arbiter did not answer (%#x after %u us)\n", status, TRANSFER_TIMEOUT_US);
+	}
 	return !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
 	       (status & STATUS_FAILURE) ? "the transfer failed" : (status & STATUS_DROPPED) ? DROPPED : NULL;
 }
@@ -295,9 +358,9 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
 
-#define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
+#define ANDROID_TORCH_MA        300             /* vayu led:torch_0 current-ma */
 #define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
+#define ANDROID_ITARGET         23              /* round(300000 / 12500) - 1: the most ever written */
 #define HOTTEST_BATTERY_C       45
 
 static const uint8_t writable_regs[] = {
@@ -327,7 +390,7 @@ put(uint8_t reg, uint8_t value)
 	for (size_t i = 0; i < sizeof(writable_regs); i++) {
 		allowed |= writable_regs[i] == reg;
 	}
-	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id != 0x2ee) {
+	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id != 0x5d3) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
 		return false;
 	}
@@ -526,6 +589,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
+		start_worker();
 		wanted = value > 1000 ? 1000 : value;
 		asked++;
 	}
@@ -543,6 +607,30 @@ torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return uiomove((caddr_t)&value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
 }
 
+static bool lazy, worker;
+
+static void torch_thread(void *parameter, wait_result_t result);
+
+static int
+torch_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	return 0;
+}
+
+static void
+start_worker(void)
+{
+	thread_t thread;
+
+	if (!lazy || worker) {
+		return;
+	}
+	worker = true;
+	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 static int
 torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
@@ -550,7 +638,7 @@ torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused s
 }
 
 static const struct cdevsw torch_cdevsw = {
-	.d_open = torch_open, .d_close = torch_open, .d_read = torch_read, .d_write = torch_write,
+	.d_open = torch_open, .d_close = torch_close, .d_read = torch_read, .d_write = torch_write,
 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
@@ -564,16 +652,26 @@ now_ms(void)
 	return ns / NSEC_PER_MSEC;
 }
 
+static bool
+make_node(void)
+{
+	int major = cdevsw_add(-1, &torch_cdevsw);
+
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-torch") == NULL) {
+		say("torch: /dev/redwood-torch cannot be made\n");
+		return false;
+	}
+	return true;
+}
+
 static void
 serve(void)
 {
 	uint32_t applied = 0, times = 0, cut = 0;
 	uint64_t since = 0, last_look = 0;
 	bool waiting_for_off = false;           /* cut at the limit: dark until iOS asks for 0 */
-	int major = cdevsw_add(-1, &torch_cdevsw);
 
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-torch") == NULL) {
-		say("torch: /dev/redwood-torch cannot be made\n");
+	if (!lazy && !make_node()) {
 		return;
 	}
 	say("torch: THE LIGHT IS IOS'S (/dev/redwood-torch) from here on, until the run ends: at most Android's %u mA, at most %u s "
@@ -627,7 +725,7 @@ serve(void)
 				break;
 			}
 		}
-		wait_ms(20);
+		sleep_ms(20);
 	}
 	if (lit) {
 		(void)dark();
@@ -638,17 +736,45 @@ serve(void)
 
 /* ---- the start ------------------------------------------------------------------------------------- */
 
+/* torch_stage=N: stop after the Nth step, to find which one costs the display (0 = nothing done) */
+static uint32_t torch_stage = ~0u;
+
+static bool
+stage_done(uint32_t step)
+{
+	if (torch_stage > step) {
+		return false;
+	}
+	say("torch: stopping at stage %u of the bring-up\n", step);
+	return true;
+}
+
 static void
 torch_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t version, channels;
 	uint8_t id[2] = { 0, 0 }, revision = 0, alarm_status = 0;
+	uint32_t delay_s = 0, nolook = 0;
+
+	PE_parse_boot_argn("torch_stage", &torch_stage, sizeof(torch_stage));
+	PE_parse_boot_argn("torch_delay_s", &delay_s, sizeof(delay_s));
+	if (stage_done(0)) {
+		goto out;
+	}
+	if (delay_s != 0) {
+		say("torch: level %u: waiting %u s before touching the PMIC\n", level, delay_s);
+		wait_seconds(delay_s);
+	}
+	PE_parse_boot_argn("torch_nolook", &nolook, sizeof(nolook));
 
 	say("torch: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the light on once" :
 	    "the light for iOS");
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	if (stage_done(1)) {
+		goto out;
+	}
 	version = rd(arb_core + ARB_VERSION);
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
 	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
@@ -658,16 +784,27 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
 		channels = ARB_MAX_CHANNELS;
 	}
+	if (stage_done(2)) {
+		goto out;
+	}
 	find_channel(&flash, channels);
 	find_channel(&alarm, channels);
+	if (stage_done(3)) {
+		goto out;
+	}
 	if (!flash.found || spmi_read(&flash, FLASH_TYPE, id, 2) != NULL || spmi_read(&flash, FLASH_REVISION1, &revision, 1) != NULL) {
 		say("torch: the flash module cannot be read\n");
 		goto out;
 	}
 	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
-	show_registers();
-	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
+	    id[0] == 0x18 && id[1] == 0x04 ? ": the PM8150L flash LED module" : ": NOT WHAT WAS EXPECTED");
+	if (stage_done(4)) {
+		goto out;
+	}
+	if (!nolook) {
+		show_registers();
+	}
+	if (!nolook && alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
 
 		say("torch: the PMIC's temperature alarm (subtype %#x) says %#x: stage %u%s\n", alarm_subtype, alarm_status, stage,
@@ -675,7 +812,10 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	} else {
 		alarm.found = false;
 	}
-	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
+	if (stage_done(5)) {
+		goto out;
+	}
+	if (id[0] != 0x18 || id[1] != 0x04 || level < 2) {
 		goto out;
 	}
 	if (!flash.writable) {
@@ -705,7 +845,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 			    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
 			show_registers();
 			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL;) {
-				wait_ms(100);
+				sleep_ms(100);
 			}
 			if (why != NULL) {
 				note("OFF early: %s", why);
@@ -732,6 +872,15 @@ redwood_torch_init(void)
 		return;
 	}
 	level = level > 3 ? 3 : level;
+	if (level == 3) {
+		/*
+		 * iOS asks for the light only when it wants it, so nothing of the PMIC is touched at
+		 * boot: the device is made here, and the work starts on the first open (torch_open).
+		 */
+		lazy = true;
+		(void)make_node();
+		return;
+	}
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

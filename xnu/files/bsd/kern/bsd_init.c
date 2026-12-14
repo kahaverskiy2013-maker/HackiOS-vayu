@@ -147,12 +147,13 @@
 #include <net/if_ether.h>               /* for ether_family_init() */
 #include <net/if_gif.h>                 /* for gif_init() */
 #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
-#include <sys/redwood_input.h>
-#include <sys/redwood_audio.h>
-#include <sys/redwood_virtio_blk.h>
-#include <sys/redwood_sparse.h>
+#include <sys/hakios.input.h>
+#include <sys/hakios.audio.h>
+#include <sys/hakios.virtio_blk.h>
+#include <sys/hakios.sparse.h>
+#include <sys/hakios.version.h>
 #if APFS
-#include <sys/redwood_apfs_check.h>
+#include <sys/hakios.apfs_check.h>
 #endif
 #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
 #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
@@ -480,8 +481,6 @@ bsd_rooted_ramdisk(void)
  * of the tro_ucred field so that the uthread structure can be
  * used like any other.
  */
-volatile int vayu_bsd_init_done = 0;
-
 void
 bsd_init(void)
 {
@@ -985,13 +984,15 @@ bsd_init(void)
 
 		bsd_init_kprintf("calling devfs_kernel_mount\n");
 		devfs_kernel_mount(mounthere);
-		redwood_input_init();           /* /dev/redwood-touch */
-		redwood_audio_init();           /* /dev/redwood-audio */
-		redwood_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
-		redwood_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
+		hakios_version_init();         /* kern.hakios.version, and the version in the boot log */
+		hakios_input_init();           /* /dev/hakios-touch */
+		vayu_nvt_init();             /* boot-args touchscreen=1 touch_driver=nvt: vayu's panel */
+		hakios_audio_init();           /* /dev/hakios-audio */
+		hakios_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
+		hakios_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
 #if APFS
 		/* mounts and walks /dev/rvblk0 once userland has /private/var up */
-		redwood_apfs_check_init();
+		hakios_apfs_check_init();
 #endif
 	}
 #endif /* DEVFS */
@@ -1064,14 +1065,6 @@ bsd_init(void)
 #endif /* DEVELOPMENT || DEBUG */
 
 	bsd_init_kprintf("done\n");
-	vayu_bsd_init_done = 1;
-	{
-		/* The touch screen's thread starts only now: started from redwood_input_init() it would
-		 * be running before this point, and on one processor awake it starved init. */
-		extern void vayu_touch_init(void);
-
-		vayu_touch_init();
-	}
 }
 
 void
@@ -1133,9 +1126,7 @@ setconf(void)
 	u_int32_t       flags;
 	kern_return_t   err;
 
-	printf("setconf: asking IOKit for the root device\n");
 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
-	printf("setconf: IOFindBSDRoot returned %d, root device '%s'\n", err, rootdevice);
 	if (err) {
 		printf("setconf: IOFindBSDRoot returned an error (%d);"
 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */

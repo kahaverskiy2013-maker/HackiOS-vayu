@@ -1,0 +1,4 @@
+# Start launchd-owned mediaserverd after the UI is ready, with the media hook from its plist.
+/redwood/bin/media_start 45 &
+# Unlock, then open Camera only after mediaserverd has had time to register its Mach services.
+/redwood/bin/rwtouch wait 80 swipe 0.5 0.985 0.5 0.3 200 wait 65 tap 0.845 0.36 wait 55

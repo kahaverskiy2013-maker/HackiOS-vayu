@@ -5,7 +5,7 @@
  * followed by the pixels. Every client that knows a surface has the whole of it mapped once.
  * Surfaces travel between processes as Mach send rights (IOSurfaceSendRight) or by number.
  *
- * What is not here: child surfaces, wrapping of client memory, purgeability, compression,
+ * What is not here: child surfaces, wrapping of client memory in pieces, purgeability, compression,
  * notifications. Calls that are not implemented are logged once and refused.
  */
 
@@ -14,6 +14,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <libkern/c++/OSDictionary.h>
@@ -25,6 +26,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
+#include <mach/vm_param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
@@ -35,7 +37,7 @@ static_assert(sizeof(struct minisurf_result) == 0x68, "result layout");
 static_assert(offsetof(struct minisurf_shared, attachments) == 0x30, "shared layout");
 static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane) == MINISURF_RESULT_MAX, "result size");
 
-/* IOConnectCallMethod selectors of IOSurfaceRootUserClient (iOS 16.5) */
+/* IOConnectCallMethod selectors of IOSurfaceRootUserClient (Darwin userland 16.5) */
 enum {
 	kSurfaceMethodCreate            = 0,
 	kSurfaceMethodLookup            = 4,
@@ -57,8 +59,6 @@ enum {
 	kSurfaceMethodSetIndexedTimestamp = 33,
 	kSurfaceMethodLookupFromPort    = 34,
 	kSurfaceMethodCreatePort        = 35,
-	kSurfaceMethodUnnamed40         = 40,    /* PosterBoard asks for it: nothing in, nothing out */
-	kSurfaceMethodUnnamed41         = 41,    /* ... and one scalar in, nothing out */
 	kSurfaceMethodDetachModeCode    = 43,
 	kSurfaceMethodSetOwnershipIdentity = 44,
 };
@@ -105,6 +105,31 @@ static char             gSurfaceTraceOf[32];
 
 extern "C" void loader_log_line(const char *line);
 
+/*
+ * Every line of this file goes to the loader's log too, which is the one a run's log keeps: IOLog
+ * alone does not reach it (MiniIOMobileFramebuffer.cpp says why at its top). What is here is the
+ * surfaces' own account -- made, freed, and what that cost (MiniIOSurfaceCost()) -- and the scanout
+ * pool's setup, none of which a run could see before: T120b.
+ */
+extern "C" void loader_log_putc(char c);
+
+static void surfaceLog(const char * format, ...) __printflike(1, 2);
+static void
+surfaceLog(const char * format, ...)
+{
+	char line[512];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char * c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	(IOLog)("%s", line);                    /* (in parentheses: IOLog is this, below) */
+}
+#define IOLog(...)      surfaceLog(__VA_ARGS__)
+
 /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
 static void
 traceLine(const char * format, ...)
@@ -118,7 +143,7 @@ traceLine(const char * format, ...)
 	if (gSurfaceTraceOf[0] != 0) {
 		loader_log_line(line);
 	}
-	IOLog("%s", line);
+	(IOLog)("%s", line);                    /* (not the tee: a traced line is in the loader's log already) */
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -153,6 +178,29 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
+/* boot-arg surf_wrap=0: surfaces around the client's pictures refused, as before methodWrapClientImage (for comparing) */
+static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
+
+/*
+ * Boot-arg fb_zero=1: the pixels of the display's surfaces are frames the loader kept for it below
+ * 4 GB (boot-args fb_spare_pa and fb_spare_frames), outside XNU's memory. They are held as physical
+ * ranges mapped once, write-combined, and never given back: the display's driver can then take a
+ * frame as it is, without the pixels having to be copied anywhere first. Only CoreAnimation's own
+ * surfaces -- 1125 x 2436, BGRA, one plane -- are made that way, and only while a frame is free.
+ */
+#define SCANOUT_SLOT_BYTES      0xC00000u               /* 12 MiB: one frame the loader kept */
+#define SCANOUT_SLOTS           4
+static TUNABLE(uint32_t, gSurfaceZero, "fb_zero", 0);   /* boot-arg fb_zero=1 (default 0: nothing of this is used) */
+static struct {
+	IOMemoryDescriptor *    memory;         /* the whole frame: made at its first use and kept for the boot */
+	IOMemoryMap *           map;            /* ... and where it is here, write-combined, likewise kept */
+	uint64_t                phys;           /* where the frame is (fb_spare_pa + its number times its size) */
+	bool                    used;           /* a surface's pixels right now */
+	bool                    said;           /* the line about the first surface on it has been said */
+} gScanout[SCANOUT_SLOTS];
+static uint32_t         gScanoutSlots;          /* frames the loader kept (at most SCANOUT_SLOTS) */
+static IOLock *         gScanoutLock;           /* around gScanout[].used, and making a frame ready */
+static void             scanoutGive(int slot);
 
 void
 MiniIOSurfaceClearKept(void)
@@ -292,6 +340,12 @@ MiniIOSurface::free(void)
 		client->release();
 		client = NULL;
 	}
+	/* The pixels' frame goes back to the pool (it stays mapped); the state page goes back as before. */
+	OSSafeReleaseNULL(scanout);
+	if (scanoutSlot >= 0) {
+		scanoutGive(scanoutSlot);
+		scanoutSlot = -1;
+	}
 	if (memory != NULL) {
 		surfaceMemoryBack(memory);
 		memory = NULL;
@@ -316,6 +370,47 @@ MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t
 	absolutetime_to_nanoseconds(gSurfaceFreeing, &nanos);
 	*freeing = *freed ? nanos / NSEC_PER_USEC / *freed : 0;
 	gSurfaceMaking = gSurfaceFreeing = 0;
+}
+
+/*
+ * A surface whose pixels are a scanout frame (boot-arg fb_zero=1): where that frame is in physical
+ * memory, and how long one row of the pixels is. False for every other surface.
+ */
+bool
+MiniIOSurfaceScanout(MiniIOSurface * s, uint64_t * phys, uint32_t * bytesPerRow)
+{
+	if (s == NULL || s->scanout == NULL || s->scanoutSlot < 0 || (uint32_t) s->scanoutSlot >= gScanoutSlots) {
+		return false;
+	}
+	if (phys != NULL) {
+		*phys = gScanout[s->scanoutSlot].phys;
+	}
+	if (bytesPerRow != NULL) {
+		*bytesPerRow = s->info.bytesPerRow;
+	}
+	return true;
+}
+
+/* The scanout pool: how many frames the loader kept and how many surfaces have one now. */
+void
+MiniIOSurfacePoolInfo(uint32_t * slots, uint32_t * used)
+{
+	uint32_t all = 0, taken = 0;
+
+	if (gScanoutLock != NULL) {
+		IOLockLock(gScanoutLock);
+		all = gScanoutSlots;
+		for (uint32_t i = 0; i < all; i++) {
+			taken += gScanout[i].used;
+		}
+		IOLockUnlock(gScanoutLock);
+	}
+	if (slots != NULL) {
+		*slots = all;
+	}
+	if (used != NULL) {
+		*used = taken;
+	}
 }
 
 /* The values changed: a new seed, and how much room a client needs to fetch them. */
@@ -439,6 +534,126 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
 	}
 }
 
+/* A boot-argument that is a number: "0x..." in hex, otherwise decimal. False if it is not there or is not a number. */
+static bool
+bootArgNumber(const char * name, uint64_t * value)
+{
+	char text[32];
+	uint64_t number = 0;
+	unsigned base = 10;
+	const char * at = text;
+
+	if (!PE_parse_boot_arg_str(name, text, sizeof(text)) || text[0] == 0) {
+		return false;
+	}
+	if (at[0] == '0' && (at[1] == 'x' || at[1] == 'X')) {
+		base = 16;
+		at += 2;
+	}
+	if (*at == 0) {
+		return false;
+	}
+	for (; *at != 0; at++) {
+		unsigned digit;
+
+		if (*at >= '0' && *at <= '9') {
+			digit = (unsigned) (*at - '0');
+		} else if (base == 16 && *at >= 'a' && *at <= 'f') {
+			digit = (unsigned) (*at - 'a' + 10);
+		} else if (base == 16 && *at >= 'A' && *at <= 'F') {
+			digit = (unsigned) (*at - 'A' + 10);
+		} else {
+			return false;
+		}
+		number = number * base + digit;
+	}
+	*value = number;
+	return true;
+}
+
+/* Called once at MiniIOSurfaceStart(): the frames the loader said it kept, if fb_zero is on. */
+static void
+scanoutSetup(void)
+{
+	uint64_t pa = 0, frames = 0;
+
+	if (!gSurfaceZero) {
+		return;
+	}
+	gScanoutLock = IOLockAlloc();
+	if (gScanoutLock == NULL || !bootArgNumber("fb_spare_pa", &pa) || !bootArgNumber("fb_spare_frames", &frames) ||
+	    pa == 0 || frames == 0) {
+		IOLog("MiniIOSurface: fb_zero=1 but no frames are kept for the display\n");
+		gScanoutSlots = 0;
+		return;
+	}
+	if (frames > SCANOUT_SLOTS) {
+		frames = SCANOUT_SLOTS;
+	}
+	for (uint32_t i = 0; i < frames; i++) {
+		gScanout[i].phys = pa + (uint64_t) i * SCANOUT_SLOT_BYTES;
+	}
+	gScanoutSlots = (uint32_t) frames;
+	IOLog("MiniIOSurface: %u frames of %u bytes kept for scanout at phys 0x%llx (fb_zero=1)\n", gScanoutSlots,
+	    SCANOUT_SLOT_BYTES, (unsigned long long) pa);
+}
+
+/* A free frame, taken for a surface's pixels; -1 if there is none. The frame's memory is made ready at its first use. */
+static int
+scanoutTake(void)
+{
+	int taken = -1;
+
+	if (gScanoutLock == NULL) {
+		return -1;
+	}
+	IOLockLock(gScanoutLock);
+	for (uint32_t i = 0; i < gScanoutSlots; i++) {
+		if (!gScanout[i].used) {
+			gScanout[i].used = true;
+			taken = (int) i;
+			break;
+		}
+	}
+	if (taken >= 0 && gScanout[taken].memory == NULL) {
+		uint64_t phys = gScanout[taken].phys;
+		IOMemoryDescriptor * memory = IOMemoryDescriptor::withPhysicalAddress(phys, SCANOUT_SLOT_BYTES, kIODirectionInOut);
+		IOMemoryMap * map = memory != NULL ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+
+		if (map == NULL) {
+			OSSafeReleaseNULL(memory);
+			IOLog("MiniIOSurface: the scanout frame at phys 0x%llx cannot be mapped\n", (unsigned long long) phys);
+			gScanout[taken].used = false;
+			taken = -1;
+		} else {
+			gScanout[taken].memory = memory;        /* (kept for the boot: the frame is not XNU's to free) */
+			gScanout[taken].map = map;
+		}
+	}
+	IOLockUnlock(gScanoutLock);
+	return taken;
+}
+
+/* Given back by a surface that is gone: the frame stays mapped, for the next surface. */
+static void
+scanoutGive(int slot)
+{
+	if (slot < 0 || (uint32_t) slot >= gScanoutSlots || gScanoutLock == NULL) {
+		return;
+	}
+	IOLockLock(gScanoutLock);
+	gScanout[slot].used = false;
+	IOLockUnlock(gScanoutLock);
+}
+
+/* Whether a surface being made is one of the display's own: CoreAnimation's, 1125 x 2436 BGRA, one plane. */
+static bool
+scanoutWanted(uint32_t width, uint32_t height, uint32_t format, uint32_t planeCount, uint32_t alloc)
+{
+	return gSurfaceZero != 0 && width == 1125 && height == 2436 && format == FOURCC('B', 'G', 'R', 'A') && planeCount <= 1 &&
+	    alloc <= SCANOUT_SLOT_BYTES;
+}
+
 /*
  * Make a surface from the properties a client gave to IOSurfaceCreate().
  * Returned with one holder, and entered in the table.
@@ -529,6 +744,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			p->width = dictNumber(pd, "IOSurfacePlaneWidth", width);
 			p->height = dictNumber(pd, "IOSurfacePlaneHeight", height);
+			/* a plane is no bigger than a surface may be: the sizes below are not allowed to wrap */
+			if (p->width > MINISURF_MAX_DIMENSION || p->height > MINISURF_MAX_DIMENSION) {
+				s->release();
+				return NULL;
+			}
 			p->bytesPerElement = (uint16_t) dictNumber(pd, "IOSurfacePlaneBytesPerElement", bpe ? bpe : 1);
 			p->elementWidth = (uint8_t) pew;
 			p->elementHeight = (uint8_t) peh;
@@ -538,7 +758,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
 			if (p->size == 0) {
-				p->size = p->bytesPerRow * ((p->height + peh - 1) / peh);
+				/* (in 64 bits: a stride of the caller's times the rows can pass 32) */
+				uint64_t planeBytes = (uint64_t) p->bytesPerRow * ((p->height + peh - 1) / peh);
+
+				if (planeBytes > MINISURF_MAX_ALLOC) {
+					s->release();
+					return NULL;
+				}
+				p->size = (uint32_t) planeBytes;
 			}
 			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
 			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
@@ -593,7 +820,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	needed += offset;
 	alloc = dictNumber(props, "IOSurfaceAllocSize", 0);
 	if (alloc < needed) {
-		if (alloc != 0) {
+		/* (a surface around the owner's memory has the owner's size: a mask's last row is only as long as it is wide) */
+		if (alloc != 0 && wrapped == NULL) {
 			IOLog("MiniIOSurface: alloc size %u too small for %ux%u '%.4s', using %llu\n", alloc, width, height,
 			    (const char *) &format, needed);
 		}
@@ -612,12 +840,45 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	} else {
 		/* (the memory is as big as its owner says, and not a byte of ours is added to it) */
 		alloc = dictNumber(props, "IOSurfaceAllocSize", (uint32_t) needed);
+		/* the owner's number replaced the checked one above: it gets the same limits, so that a size of 0 or of gigabytes is not taken */
+		if (alloc == 0 || alloc > MINISURF_MAX_ALLOC) {
+			s->release();
+			return NULL;
+		}
+	}
+	/*
+	 * The display's own surfaces get their pixels from a frame the loader kept, when fb_zero is on
+	 * and one is free; then `memory` is the page of shared state alone, as for a wrapped surface,
+	 * and the frame itself is `scanout`.
+	 */
+	if (wrapped == NULL && scanoutWanted(width, height, format, planeCount, alloc)) {
+		int slot = scanoutTake();
+
+		if (slot >= 0) {
+			s->scanout = IOSubMemoryDescriptor::withSubRange(gScanout[slot].memory, 0, round_page_64((uint64_t) alloc),
+			    kIODirectionInOut);
+			if (s->scanout != NULL) {
+				s->scanoutSlot = slot;
+			} else {
+				scanoutGive(slot);
+			}
+		}
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	if (s->scanout != NULL) {
+		/* (the pixels are the slot's own: `memory` is the page of shared state alone, as for a wrapped surface) */
+		s->memory = surfaceMemory(PAGE_SIZE);
+	} else {
+		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	}
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
+		OSSafeReleaseNULL(s->scanout);
+		if (s->scanoutSlot >= 0) {
+			scanoutGive(s->scanoutSlot);
+			s->scanoutSlot = -1;
+		}
 		s->release();
 		*error = kIOReturnNoMemory;
 		return NULL;
@@ -625,7 +886,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
-	if (wrapped != NULL) {
+	if (s->scanout != NULL) {
+		s->kpixels = (uint8_t *) gScanout[s->scanoutSlot].map->getVirtualAddress();
+		bzero(s->kpixels, alloc);               /* (a new surface is all zeroes, whoever makes it) */
+	} else if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
 		IOReturn held = kIOReturnNoMemory;
@@ -705,6 +969,21 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	IOLockUnlock(gSurfaceLock);
 
+	if (s->scanout != NULL && s->scanoutSlot >= 0) {
+		uint64_t phys;
+		bool first;
+
+		IOLockLock(gScanoutLock);               /* (the first surface on a frame is said once: which frame it is) */
+		first = !gScanout[s->scanoutSlot].said;
+		gScanout[s->scanoutSlot].said = true;
+		phys = gScanout[s->scanoutSlot].phys;
+		IOLockUnlock(gScanoutLock);
+		if (first) {
+			IOLog("MiniIOSurface: surface %u (1125x2436 BGRA, %u bytes, %u per row) on scanout slot %d at phys 0x%llx\n",
+			    s->sid, s->info.allocSize, s->info.bytesPerRow, s->scanoutSlot, (unsigned long long) phys);
+		}
+	}
+
 	*error = kIOReturnSuccess;
 	return s;
 }
@@ -744,6 +1023,37 @@ MiniIOSurfaceCopy(uint32_t sid)
 	}
 	IOLockUnlock(gSurfaceLock);
 	return s;
+}
+
+/* A retained object is alive, but not necessarily busy to IOSurfaceIsInUse.
+ * Publish display ownership before SwapEnd returns so CA cannot recycle a queued frame. */
+MiniIOSurface *
+MiniIOSurfaceCopyForDisplay(uint32_t sid)
+{
+ MiniIOSurface *s = NULL;
+ if (gSurfaceLock == NULL || sid == 0 || sid >= MINISURF_TABLE_SIZE) return NULL;
+ IOLockLock(gSurfaceLock);
+ s = gSurfaceTable[sid];
+ if (s != NULL) {
+  surfaceHold(s);
+  s->useCount[0]++;
+  s->shared()->useCount = (uint64_t)s->useCount[1] << 32 | s->useCount[0];
+  __asm__ volatile ("dmb ishst" ::: "memory");
+ }
+ IOLockUnlock(gSurfaceLock);
+ return s;
+}
+void
+MiniIOSurfaceDisplayDone(MiniIOSurface *s)
+{
+ if (s == NULL) return;
+ IOLockLock(gSurfaceLock);
+ assert(s->useCount[0] != 0);
+ s->useCount[0]--;
+ s->shared()->useCount = (uint64_t)s->useCount[1] << 32 | s->useCount[0];
+ __asm__ volatile ("dmb ishst" ::: "memory");
+ surfaceUnhold(s);
+ IOLockUnlock(gSurfaceLock);
 }
 
 /* How many surfaces there are and how much (wired) memory they hold: for the kernel's memory report. */
@@ -844,6 +1154,7 @@ MiniIOSurfaceStart(IOService * provider)
 
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
+	scanoutSetup();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
@@ -889,6 +1200,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 
 	IOReturn methodInit(IOExternalMethodArguments * args);
 	IOReturn methodCreate(IOExternalMethodArguments * args);
+	IOReturn methodWrapClientImage(IOExternalMethodArguments * args);
 	IOReturn methodLookup(IOExternalMethodArguments * args);
 	IOReturn methodLookupFromPort(IOExternalMethodArguments * args);
 	IOReturn methodCreatePort(IOExternalMethodArguments * args);
@@ -1019,7 +1331,19 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	bzero(ref, sizeof(*ref));
 	ref->surface = surface;
 	ref->map = map;
-	if (surface->client != NULL && surface->clientTask != fTask) {
+	if (surface->scanout != NULL) {
+		/*
+		 * The state page is all that could be mapped above: the pixels are a frame the loader kept,
+		 * and the client gets it as it is, write-combined (the GPU draws into it).
+		 */
+		ref->pixelMap = surface->scanout->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		if (ref->pixelMap == NULL) {
+			IOLog("MiniIOSurface: cannot map the pixels of surface %u into the client\n", surface->sid);
+			OSSafeReleaseNULL(ref->map);
+			fRefCount--;
+			return NULL;
+		}
+	} else if (surface->client != NULL && surface->clientTask != fTask) {
 		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
 	}
 	surfaceHold(surface);
@@ -1065,7 +1389,8 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	memcpy(r + 1, s->planes, size - sizeof(*r));
 	r->shared = address;
 	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+	/* (the pixels are after the state page, or where their own mapping -- another client's memory, a scanout frame -- put them) */
+	r->base = known ? ~0ULL : s->client == NULL && s->scanout == NULL ? address + PAGE_SIZE :
 	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;
@@ -1199,6 +1524,9 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	}
 
 	uint64_t mapped_at = mach_absolute_time();
+	/* the surface can be gone once the creator's hold is dropped (when the reply did not fit): its size is read now, not after */
+	uint32_t createdBytes = s->info.allocSize;
+
 	IOLockLock(gSurfaceLock);
 	ref = addRef(s);
 	ret = ref ? returnSurface(ref, false, args) : kIOReturnNoMemory;
@@ -1210,7 +1538,7 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	mapped_at = mach_absolute_time() - mapped_at;
 	OSAddAtomic64((SInt64) (mach_absolute_time() - began), (SInt64 *) &gSurfaceMaking);
 	OSIncrementAtomic(&gSurfacesMade);
-	if (s->info.allocSize >= SURFACE_KEEP_FROM) {
+	if (createdBytes >= SURFACE_KEEP_FROM) {
 		/* the big ones (the window server's of the whole display): where the time to make one goes, every 5 s */
 		static uint64_t since, all, making, mapping;
 		static uint32_t count;
@@ -1238,6 +1566,74 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 			all = making = mapping = 0;
 		}
 	}
+	return ret;
+}
+
+/*
+ * A surface around a picture of the client's own (IOSurfaceWrapClientImage): what CoreAnimation's OpenGL ES renderer asks
+ * for each image it is to draw from -- a picture, a glyph mask, a gradient. While it was refused the window server asked
+ * about 4000 times a second, drew those images another way every frame, and 9% of its drawing thread's time went to the
+ * refusals alone (eagl.c's glprof). The request is 32 bytes (as seen on the phone, see externalMethod's log of it):
+ *
+ *     address (8), width, height, pixel format, bytes per element, bytes per row, size (4 each)
+ *
+ * with the size the owner's (a mask's last row only as long as it is wide). Made as a create with IOSurfaceAddress is:
+ * the surface's pixels are that memory itself, and the reply is a create's.
+ */
+IOReturn
+IOSurfaceRootUserClient::methodWrapClientImage(IOExternalMethodArguments * args)
+{
+	struct {
+		uint64_t address;
+		uint32_t width, height, format, bytesPerElement, bytesPerRow, size;
+	} request;
+	static const char * const keys[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfacePixelFormat", "IOSurfaceBytesPerElement",
+		                             "IOSurfaceBytesPerRow", "IOSurfaceAllocSize" };
+	struct minisurf_client_ref * ref;
+	OSDictionary * props;
+	MiniIOSurface * s;
+	IOReturn ret = kIOReturnSuccess;
+	uint64_t began = mach_absolute_time();
+
+	if (args->structureInput == NULL || args->structureInputSize < sizeof(request)) {
+		return kIOReturnBadArgument;
+	}
+	memcpy(&request, args->structureInput, sizeof(request));
+	if (request.address == 0 || request.size == 0) {
+		return kIOReturnBadArgument;
+	}
+	props = OSDictionary::withCapacity(8);
+	OSNumber * address = OSNumber::withNumber(request.address, 64);
+	if (props == NULL || address == NULL) {
+		OSSafeReleaseNULL(address);
+		OSSafeReleaseNULL(props);
+		return kIOReturnNoMemory;
+	}
+	props->setObject("IOSurfaceAddress", address);
+	address->release();
+	const uint32_t values[] = { request.width, request.height, request.format, request.bytesPerElement, request.bytesPerRow,
+		                    request.size };
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]) && ret == kIOReturnSuccess; i++) {
+		OSNumber * n = OSNumber::withNumber(values[i], 32);
+
+		ret = n != NULL && props->setObject(keys[i], n) ? kIOReturnSuccess : kIOReturnNoMemory;
+		OSSafeReleaseNULL(n);
+	}
+	s = ret == kIOReturnSuccess ? surfaceCreate(props, &ret) : NULL;
+	props->release();
+	if (s == NULL) {
+		return ret;
+	}
+	IOLockLock(gSurfaceLock);
+	ref = addRef(s);
+	ret = ref ? returnSurface(ref, false, args) : kIOReturnNoMemory;
+	if (ref != NULL && ret != kIOReturnSuccess) {
+		dropRef(ref);
+	}
+	surfaceUnhold(s);                       /* the maker's hold; the client's own is in the ref */
+	IOLockUnlock(gSurfaceLock);
+	OSAddAtomic64((SInt64) (mach_absolute_time() - began), (SInt64 *) &gSurfaceMaking);
+	OSIncrementAtomic(&gSurfacesMade);
 	return ret;
 }
 
@@ -1586,6 +1982,11 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return methodInit(args);
 	case kSurfaceMethodCreate:
 		return methodCreate(args);
+	case kSurfaceMethodWrapClientImage:
+		if (gSurfaceWrap) {
+			return methodWrapClientImage(args);
+		}
+		break;
 	case kSurfaceMethodLookup:
 		return methodLookup(args);
 	case kSurfaceMethodLookupFromPort:
@@ -1676,25 +2077,34 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 		return kIOReturnSuccess;
 
-	case kSurfaceMethodUnnamed40:
-	case kSurfaceMethodUnnamed41:
-		/*
-		 * iOS 16.5 has two selectors here that Apple's open source enum does not name. PosterBoard
-		 * asks for both -- the run of 1 November 17:58 never came back, its log ending on these two
-		 * at 160.7 s -- and nothing here knows what they do. They are answered the way the
-		 * accounting group above is: outputs zeroed, success. A client that is probing them gets an
-		 * answer, and one that is setting something has it accepted and ignored.
-		 */
-		if (args->scalarOutputCount != 0) {
-			bzero(args->scalarOutput, args->scalarOutputCount * sizeof(args->scalarOutput[0]));
-		}
-		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
-			bzero(args->structureOutput, args->structureOutputSize);
-		}
-		return kIOReturnSuccess;
-
 	default:
 		break;
+	}
+
+	/*
+	 * Surfaces around memory of the client's own (IOSurfaceWrapClientMemory; the image's are made: methodWrapClientImage):
+	 * what is asked, said for the first few and every thousandth, is the layout of the request for when they are made --
+	 * that is how the image's was learnt, at about 4000 refused requests a second from the window server.
+	 */
+	if (selector == kSurfaceMethodWrapClientImage || selector == kSurfaceMethodWrapClientMemory) {
+		static uint32_t wraps[2];
+		uint32_t n = ++wraps[selector - kSurfaceMethodWrapClientImage];
+
+		if (n <= 6 || n % 1000 == 0) {
+			char hex[3 * 64 + 1] = "", procname[32] = "?";
+			const uint8_t * in = (const uint8_t *)args->structureInput;
+			uint32_t size = args->structureInputSize < 64 ? args->structureInputSize : 64;
+
+			for (uint32_t i = 0; in != NULL && i < size; i++) {
+				snprintf(hex + 3 * i, sizeof(hex) - 3 * i, "%02x ", in[i]);
+			}
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniIOSurface: wrap client %s #%u from %s[%d]: scalars %u (%#llx %#llx %#llx), structure %u in, %u out: %s\n",
+			    selector == kSurfaceMethodWrapClientImage ? "image" : "memory", n, procname, proc_selfpid(),
+			    args->scalarInputCount, args->scalarInputCount > 0 ? args->scalarInput[0] : 0ULL,
+			    args->scalarInputCount > 1 ? args->scalarInput[1] : 0ULL, args->scalarInputCount > 2 ? args->scalarInput[2] : 0ULL,
+			    args->structureInputSize, args->structureOutputSize, hex);
+		}
 	}
 
 	if (selector < 128 && !(gSurfaceLogged[selector / 64] & (1ULL << (selector % 64)))) {

@@ -7,7 +7,7 @@
  * surfaces of its layers into that memory, and "vsync" is a timer.
  *
  * The protocol (selectors and the layout of the swap request) was worked out from the
- * user-space side of Darwin userland 16.5. Everything not implemented is logged once.
+ * user-space side of iOS 16.5. Everything not implemented is logged once.
  */
 
 #include <IOKit/IOLib.h>
@@ -21,26 +21,148 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <kern/thread_call.h>
-#include <sys/sysctl.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
+#include <os/atomic_private.h>
 extern "C" {
 #include <console/video_console.h>
 extern struct vc_info vinfo;            /* the boot framebuffer, as the text console knows it */
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter,
+    integer_t priority, thread_t * new_thread);
 }
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniIOSurface.h"
 
-extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+static void fbLogProperty(const char * who, const OSSymbol * key, OSObject * value);
 
-/* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
+extern "C" void loader_log_putc(char c);
+/*
+ * Every line of this driver also goes to the loader's log, which is the one a run's log keeps: IOLog
+ * alone does not reach it. (The TEST5Q run -- 73 boots, 2823889 lines, artifacts/vayu/test5-20261027 --
+ * has not one line of this driver in it, while the same boot's printf lines from bsd/dev/ are all
+ * there: "vayu: ...", "vayu-vsync: ...". A frame that comes out blank cannot be seen in a log that
+ * the driver of the panel does not write to.) The same way MiniAppleStockholm.cpp and vayu_vsync.c do it.
+ */
+static void fbLog(const char * format, ...) __printflike(1, 2);
+
+static void
+fbLog(const char * format, ...)
+{
+	char line[1024];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char * c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	(IOLog)("%s", line);                    /* (in parentheses: IOLog is this, below) */
+}
+#define IOLog(...)      fbLog(__VA_ARGS__)
+
+/*
+ * The panel's backlight, if a driver has one (vayu: vayu_wled.c sets it with vayu_wled=2): called with false when
+ * iOS asks for the display to be powered down (RequestPowerChange, in[0] == 0) and true when it asks for it back.
+ */
+extern "C" { bool (*hakios_display_power)(bool on) = NULL; }
+extern "C" { volatile bool hakios_display_is_off = false; }
+static uint64_t gBootBannerStartAbs;
+
+static void
+drawBootBanner(uint8_t * base, uint32_t width, uint32_t height, uint32_t rowBytes)
+{
+	static const uint8_t glyphs[][7] = {
+		/* 'b' */ { 0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e },
+		/* 'y' */ { 0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e },
+		/* ':' */ { 0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00 },
+		/* 'k' */ { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 },
+		/* 'u' */ { 0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d },
+		/* 'g' */ { 0x00, 0x00, 0x0f, 0x11, 0x0f, 0x01, 0x0e },
+		/* '_' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f },
+		/* 't' */ { 0x08, 0x08, 0x1e, 0x08, 0x08, 0x09, 0x06 },
+		/* 'e' */ { 0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e },
+		/* 'c' */ { 0x00, 0x00, 0x0e, 0x11, 0x10, 0x11, 0x0e },
+		/* 'h' */ { 0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11 },
+	};
+	static const uint8_t text_idx[] = { 0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10 }; /* by:kugg_tech */
+	uint64_t uptime_ns = 0;
+
+	if (base == NULL || width < 400 || height < 240 || gBootBannerStartAbs == 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - gBootBannerStartAbs, &uptime_ns);
+	if (uptime_ns >= 40ULL * NSEC_PER_SEC) {
+		return;
+	}
+	const uint32_t scale = 5;
+	const uint32_t char_step = 6 * scale;
+	const uint32_t total_w = (uint32_t)(sizeof(text_idx)) * char_step - scale;
+	const uint32_t start_x = (width - total_w) / 2;
+	const uint32_t start_y = height - 180;
+
+	for (uint32_t i = 0; i < (uint32_t)sizeof(text_idx); i++) {
+		const uint8_t * g = glyphs[text_idx[i]];
+		uint32_t gx = start_x + i * char_step;
+		for (uint32_t row = 0; row < 7; row++) {
+			uint8_t bits = g[row];
+			for (uint32_t col = 0; col < 5; col++) {
+				if ((bits & (0x10 >> col)) == 0) {
+					continue;
+				}
+				uint32_t px = gx + col * scale;
+				uint32_t py = start_y + row * scale;
+				for (uint32_t dy = 0; dy < scale; dy++) {
+					uint32_t * dst = (uint32_t *)(base + (size_t)(py + dy) * rowBytes) + px;
+					for (uint32_t dx = 0; dx < scale; dx++) {
+						dst[dx] = 0xffffffffu;
+					}
+				}
+			}
+		}
+	}
+}
+/*
+ * The panel's own frame timing, if a driver can read it (vayu: vayu_vsync.c with vayu_vsync=2, from
+ * the display controller's line counter): the absolute time of the next frame start, and a frame's
+ * length. Without them refreshes are a timer at fb_hz, which beats against the panel's real rate.
+ *
+ * Boot-arg fb_120=1: the display is the panel's 120 Hz one, and iOS is told so. The mode's SyncRate
+ * (TimingElements, publishModes()) and the refresh timer are 120, a refresh is told to iOS every
+ * panel frame (no adaptive divisor of 2), and a frame is put on the panel as rows copied (the middle
+ * 1080x2400 of the picture, as fb_fit=1) rather than scaled: a scaled frame costs 5.5-7.9 ms of the
+ * 8.33 ms a 120 Hz frame has.
+ *
+ * That is this driver's half, and it was already done when a tester said 120 Hz was not visible:
+ * a test run had fb_hz=120 vayu_vsync=2 fb_vsync_div=1 fb_fit=1 fb_threads=6, and 48-59 frames a
+ * second with 292 of 300 intervals between 10 and 18 ms -- a steady 60, while the copy cost 1.0 ms
+ * and the GPU 0.7-7.7 ms. A test run had the panel's timing armed as well, and the same
+ * 301-302 frames in 5005-5013 ms: every one of ~300 swaps a window came more than a 120 Hz period
+ * after the one before. Nothing in this driver was the ceiling: the window server asked for 60
+ * frames a second. CoreAnimation keeps a 16.7 ms floor (its "minimum frame duration") on every
+ * display that is not a ProMotion one, and an iPhone X's identity is not; the port lifts it from
+ * user space, from this same boot-arg: src/inject.c (backboardd) and src/inject_sb.c (SpringBoard)
+ * answer CoreAnimation's CADisableMinimumFrameDuration[OnPhone] Info.plist key with true (the key
+ * is read through CFBundleGetValueForInfoDictionaryKey, not getenv; see inject.c). What this driver
+ * can do is tell the refreshes at the panel's rate and say in the log how many it told, so the next
+ * run shows whether the compositor took them.
+ */
+extern "C" { uint64_t (*hakios_vsync_next)(uint64_t now) = NULL; uint64_t (*hakios_vsync_frame)(void) = NULL; }
+/* the panel's brightness, 1..1000 of its full scale, if a driver has one (vayu: vayu_wled.c, vayu_wled=2) */
+extern "C" { bool (*hakios_display_brightness)(uint32_t permille) = NULL; }
+
+/* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
 	kFBMethodGetLayerDefaultSurface = 3,
 	kFBMethodSwapBegin              = 4,
@@ -77,11 +199,15 @@ enum {
 
 #define kFBNotifyVSync          5
 #define kFBNotifyTypes          8
-#define kFBRefreshHz            60                      /* unless boot-arg fb_hz says otherwise */
+#define kFBRefreshHz            60                      /* unless boot-arg fb_hz (or fb_120) says otherwise */
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
+#define FRAME_LATE_US           12000                   /* a frame this late did not come on a 120 or an 80 Hz beat */
+#define FENCE_LONG_US           4000                    /* a wait for the GPU that a 120 Hz frame cannot spare */
+#define COPY_LONG_US            3000                    /* ... and a copy that cannot */
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+#define SWAP_FENCE_MS           20                      /* the swap's own fence (a submission of anybody's before it) */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -91,7 +217,7 @@ static uint8_t  gFBCalls[128];          /* how many calls of each selector were 
 
 /*
  * The display user space is told about. The system carries the identity of the iPhone X
- * (see the loader), and Darwin knows what screen that phone has: with any other size
+ * (see the loader), and iOS knows what screen that phone has: with any other size
  * MobileGestalt reports an unknown screen class and the user interface has no layout for it.
  * So the display is always the iPhone's, and a swap scales the picture to the panel that is
  * really there (in QEMU the loader makes the panel exactly this size and nothing is scaled).
@@ -112,15 +238,6 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBDefaultHeight);
 #define kFBPointsHigh           812
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
-/*
- * Boot-arg fbsubtype=N with fbscale and fbwidth/fbheight: a screen of another iPhone's class -- its pixels (fbwidth x
- * fbheight, as given, not 375 x 812 points at fbscale), its scale and its artwork-device-subtype (the device tree's
- * /product, what MobileGestalt's screen class, corner radius and artwork come from). UIKit picks the status bar's look
- * by width, scale and corner radius together and has none for the iPhone X's 375 points at 2 ("No status bar visual
- * provider ... rdar://45025538", a red bar), and PosterBoard drew no wallpaper there (2 November). fbwidth=828
- * fbheight=1792 fbscale=2 fbsubtype=1792 is the iPhone XR's: 1.85 times fewer pixels than this one's to draw.
- */
-static TUNABLE(uint32_t, gFBSubtype, "fbsubtype", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
 
@@ -143,7 +260,7 @@ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
  * frames to be matched with what the window server's per-frame lines (glframes=1,
  * userland/src/eagl.c) say. rec_step=N (2 to 8, default 3) keeps one pixel of every N instead of 3:
  * N = 4 holds 1.8 times as many frames, 6 four times. The memory is taken from the system's for the
- * whole run: 640 MB of it under a long session of applications had Darwin killing processes for
+ * whole run: 640 MB of it under a long session of applications had iOS killing processes for
  * memory, SpringBoard and the window server among them (two respring in one run); 256 did not.
  */
 static TUNABLE(uint32_t, gRecSeconds, "rec_secs", 0);
@@ -160,59 +277,130 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  * little crooked, here and there and never in the same places twice. By default every pixel of the
  * panel is worked out from the four of the picture around where it falls (bilinear).
  */
-static TUNABLE(uint32_t, gFilter, "fb_filter", 2);
+static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
 /*
- * fb_filter=2 (the default): nearest neighbour while frames come, bilinear once they stop. Bilinear costs: a frame
- * took 3.6 ms to scale onto the panel as a rule and 11 ms for one in ten, at any priority (fb_pri), against 1.7 and
- * 4.3 by nearest neighbour (touch_lat=1, 30 October) -- and at 120 Hz a refresh is 8.3 ms. What nearest neighbour
- * gets wrong (a column in 25 and a row in 67 left out) does not show while the picture moves; so a frame drawn so is
- * drawn again, filtered, when no other has come for SETTLE_MS: what stands still on the screen is the bilinear one.
+ * Boot-arg fb_fit=1: the picture is not scaled to the panel but put on it pixel for pixel, its middle
+ * 1080 x 2400 of 1125 x 2436 (22 columns cut on the left, 23 on the right, 18 rows top and bottom). A
+ * frame is then rows copied, not every pixel worked out from four (5.5-7.9 ms a frame scaled, run 194827:
+ * too slow for 120 a second). Touches are mapped to match (hakios_display_crop, hakios.input.c).
+ */
+static TUNABLE(uint32_t, gFit, "fb_fit", 0);
+/*
+ * Boot-arg fb_crop=1 (default 0: unchanged): a picture larger than the panel by no more than 64
+ * pixels each way is put on the panel pixel for pixel from its middle -- iOS's 1125x2436 surface on
+ * the 1080x2400 panel, 22 columns and 18 rows cropped -- instead of being scaled. drawRows() then
+ * takes its "unscaled" path: rows memcpy'd, not a blend and a column lookup for every pixel. This
+ * is fb_fit's crop without changing the size the display reports (fb_fit needs fbwidth/fbheight for
+ * that); touch stays 1:1 with the panel, as the shown picture is.
  *
- * Frames that come slowly are filtered at once. The home screen's clock asks for 10 frames a second, and each was drawn
- * by nearest neighbour and 40 ms later by bilinear: 51 frames and 51 drawn again in 5 seconds, every edge of a still screen
- * moving back and forth (4 November, "the screen jerks all the time"). Nearest neighbour is for FAST_FRAMES in a row and on.
+ * S8: on by default. iOS's 1125x2436 surface scaled down to 1080x2400 is the 5.5-7.9 ms a frame path
+ * measured in run 194827 -- too slow for 120; the crop is the same picture at 1.0-2.2 ms. `fb_crop=0`
+ * goes back to the scale.
  */
-#define SETTLE_MS       40
-#define FAST_FRAMES     2
-static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+static TUNABLE(uint32_t, gCrop, "fb_crop", 1);
 /*
- * Boot-arg fb_ca_hz=N: the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's. On
- * this system CoreAnimation draws at half the rate it is told unless something asks it for more: told 120 it gave 60
- * (tools/frames.py: frames every 16.7 ms, with or without CADisableMinimumFrameDurationOnPhone, CA_FORCE_120HZ and
- * CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION=0, 30 October). The refreshes themselves still come at fb_hz.
+ * fb_zero=1 (vayu, with vayu_mdp=1 and the loader's fb_spare=N): a frame that is one 1125x2436 BGRA surface of
+ * MiniIOSurface's scanout pool is not copied: the display controller's VIG0 is pointed at it (its centre 1080x2400,
+ * vayu_mdp_scanout) and the flip is taken at the panel's next frame start. Anything else is copied as before, after
+ * VIG0 is put back on the boot framebuffer. The surface shown is held until the next flip has been taken.
  */
-static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
+static TUNABLE(uint32_t, gFbZero, "fb_zero", 0);
+static TUNABLE(uint32_t, gHwFlip, "fb_hw_flip", 1);
+extern "C" bool vayu_mdp_init_flip(void);
+extern "C" bool vayu_mdp_alloc_wcomb(uint32_t size, void **va_out, uint64_t *pa_out);
+extern "C" bool vayu_mdp_wait_flush(void);
+extern "C" bool vayu_mdp_flip_async(uint64_t phys, uint32_t stride);
+extern "C" bool vayu_mdp_flip(uint64_t phys, uint32_t stride);
+extern "C" bool vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t x, uint32_t y);
+extern "C" void vayu_mdp_unscanout(void);
+/* for the touch screen with fb_fit=1: { left, top, picture width, picture height, panel width, panel height } */
+extern "C" { uint32_t hakios_display_crop[6] = { 0, 0, 0, 0, 0, 0 }; }
+static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
 /*
- * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
- * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
- * to 10 (the phone, 15 October; fb_threads=1 is how it was).
+ * With the panel's timing (vayu_vsync=2): refreshes told to iOS every N panel frames. 0 = by the drawing:
+ * the framebuffer's own copy takes 5.5-7.9 ms a frame here (run 194827: 49-56 frames a second, gaps of 10
+ * to 35 ms), so at 120 Hz frames land on every first or second refresh at random -- the jitter the owner
+ * sees. A steady 60 is smoother than a ragged 55: every second frame while the copy takes more than 60%
+ * of a frame, back to every frame below 45%. fb_120=1 forces 1 (a refresh every panel frame).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
+static TUNABLE(uint32_t, gVsyncDivisor, "fb_vsync_div", 2);
 /*
- * Boot-arg fb_pri=N: the scheduling priority of the threads that put frames on the panel (the presenter and its
- * helpers); 0 is the kernel's default for its threads. By default 92 (BASEPRI_PREEMPT): at the kernel's they lost the
- * processors to the window server's own real-time threads under load, and a frame took 3.6 ms to put on the panel
- * as a rule but 10.9 for one in ten (touch_lat=1, 30 October), more than the whole of a refresh at 120 Hz.
+ * Boot-arg fb_120=1: iOS is told the display is the panel's 120 Hz one -- the mode's SyncRate, the
+ * refresh timer and the refreshes themselves (see the top of this file).
+ *
+ * S8: on by default. The owner's normal boot (no selftest=1, no s5_..., t120=1 on the command line)
+ * had the display as an iPhone X's 60 to iOS, so UIScreen.maximumFramesPerSecond, the refresh
+ * timer and every CADisplayLink of UIKit's were built around 60, and no userland switch could make
+ * a finger-driven scroll faster than the clock behind it. The software renderer's cost is the one
+ * reason the flag used to be off; the phone now runs the window server on the GPU (gpu=1
+ * vayu_gpu=1, src/eagl.c), and TEST24 measured 105-121 frames a second during a scroll with this
+ * default on. `fb_120=0` gives the old 60 Hz identity back.
  */
-static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);
-extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
-    thread_t * new_thread);
-/* a thread of the panel's, at fb_pri */
-static kern_return_t
-panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * thread)
-{
-	if (gThreadPriority >= 1 && gThreadPriority <= 95) {
-		return kernel_thread_start_priority(continuation, parameter, (integer_t) gThreadPriority, thread);
-	}
-	return kernel_thread_start(continuation, parameter, thread);
-}
-/* kern.redwood.fb_surface: the IOSurface on the panel, for a picture of what is there (SpringBoard's wallpaper_freeze=1) */
-SYSCTL_DECL(_kern_redwood);
-static uint32_t gShownSurface;
-SYSCTL_UINT(_kern_redwood, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
-
-#define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+static TUNABLE(uint32_t, gFb120, "fb_120", 0);
+/*
+ * Boot-arg fb_swap_fence_ms=N (default 20): how long a swap waits for the GPU's last submission as of
+ * the SwapEnd that handed it over. The surfaces of a swap have fences of their own (the last submission
+ * that named them, MiniIOSurfaceDrawn) -- but the submission that ended the frame need not name the
+ * surface the frame is in (the GPU's blit into a mirror texture, freedreno's merged batches:
+ * userland/src/eagl.c), and the surface's fence then belongs to the frame before: the copy would read
+ * pixels the core is drawing into. Short, because a frame given to the GPU after the swap is not this
+ * frame's to wait for; it is a floor under the per-surface wait (SWAP_GPU_MS), not a wait for everything.
+ */
+static TUNABLE(uint32_t, gSwapFenceMs, "fb_swap_fence_ms", SWAP_FENCE_MS);
+/*
+ * Boot-arg fb_budget=0: no per-frame accounting of the frame's own three times (see frameBudget()).
+ * It is a few adds a frame, and on by default: "the frames come late -- whose?" is the question this
+ * driver kept being asked by its own log and could not answer. The five-second line it feeds says,
+ * of the frames that came later than FRAME_LATE_US after the one before, how many waited over
+ * FENCE_LONG_US for the GPU's fence and how many spent over COPY_LONG_US in the copy: a late frame
+ * with neither is one nothing asked for (the window server's own cadence), and no change here can
+ * make it come sooner.
+ */
+static TUNABLE(uint32_t, gBudget, "fb_budget", 1);
+/*
+ * Boot-arg fb_gpu_read=1 (default 0): before a surface is copied to the panel, its pixels are taken into
+ * this processor's view (MiniIOSurfaceToCpu: clean and invalidate, 11 MB of a 1125x2436 frame, some 1 to
+ * 2 ms). The GPU's submission path does that before the core is given a surface (hakios.gpu.cpp submit),
+ * which is enough when one submission a frame names it; this is for when that one was skipped (the 4 ms
+ * GPU_PUSH_AGAIN_MS of the same file) and the copy reads the frame before out of the cache.
+ */
+static TUNABLE(uint32_t, gGpuRead, "fb_gpu_read", 0);
+/*
+ * Boot-arg fb_120_idle=1 (with fb_120=1): 120 Hz only while the screen is touched. The refreshes told to iOS come
+ * every panel frame (120 a second) while a finger is down or was within fb_120_idle_ms (default 1000) ms, and every
+ * second panel frame (60 a second) after that: CoreAnimation's frames follow the refreshes, so the window server
+ * draws 60 where nothing is being touched (video, clock, an animation that runs on by itself) and the heat of the
+ * doubled frame work is spent only where the eye can see it. The mode iOS is told stays 120 (no mode switch).
+ */
+static TUNABLE(uint32_t, gFb120Idle, "fb_120_idle", 0);
+static TUNABLE(uint32_t, gFb120IdleMs, "fb_120_idle_ms", 1000);
+static bool gFb120Slow;                         /* the refreshes are now every 2nd panel frame (fb_120_idle) */
+static uint32_t gFb120Changes;                  /* ... and how often that changed, for the log */
+extern "C" uint64_t hakios_touch_idle_abs(void);       /* bsd/dev/hakios.input.c */
+extern "C" void hakios_touch_synthetic(uint32_t *samples, uint32_t *down);     /* ... and what a program posted */
+extern "C" void hakios_touch_driver(uint32_t *samples, uint32_t *down);        /* ... and what the screen's own driver posted */
+static uint32_t gModeHz;                        /* the refresh the display is said to run at (fb_120: 120) */
+static bool gPictureFit;                        /* rows copied, not scaled: fb_fit, or a 120 Hz frame's cost */
+static uint32_t gVSyncsTold;                    /* refreshes told to user space since the last 5 s line (atomic) */
+static uint64_t gFBDrawAbs;                     /* the copy's time per frame, a running average */
+static uint32_t gFBDivisor = 1;
+/*
+ * Boot-arg fb_threads=N (1 to 8): so many processors copy a frame onto the panel together (see
+ * drawRows()). Six by default since S8: every 120 Hz run (TEST9 to TEST25) used six, and the copy
+ * measured 1.0-2.2 ms a frame with them -- half the 8.33 ms the panel gives a frame. Three (the old
+ * default) was enough at 60; `fb_threads=3` gives it back.
+ */
+static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
+static TUNABLE(uint32_t, gPriority, "fb_pri", 92);
+/*
+ * Boot-arg fb_queue=N (1 to SWAP_QUEUE, default 3 since S8): how many swaps may wait for the panel
+ * besides the one being put there. A swap that comes when the queue is full is held in SwapEnd, and
+ * a window server held past its next refresh makes that refresh late (the five-second "waited for
+ * the frame before" says how often: 62 times in the 5 s of the 69 fps window, 0 in the 119 fps one).
+ * The 120 Hz runs (TEST24/25) used 3; `fb_queue=2` is the old default.
+ */
+#define SWAP_QUEUE              4                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
 swapQueue(void)
@@ -220,12 +408,58 @@ swapQueue(void)
 	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
 }
 /*
+ * Boot-arg fb_early=1: the swap at the head of the queue is let go of in show() *before* the waits
+ * for the GPU's fence and for the beat, not after them: whoever draws gets its next swap in without
+ * waiting for the one before to be drawn (one more frame in flight than there are queue places).
+ * The surface of the swap stays held here until it is on the panel, whatever the queue says -- so
+ * the window server must have that many display surfaces: the five-second line now says how many
+ * it came in ("the frames came in N different surfaces"), and N must be above fb_queue + 1 for this.
+ */
+static TUNABLE(uint32_t, gEarly, "fb_early", 0);
+/*
  * Boot-arg touch_lat=1: a line for every swap handed over ("tl: s ID at US") and for every frame
  * put on the panel ("tl: v ID ready US shown US done US": the GPU done with it, its beat come, the
  * pixels in the panel's memory), in microseconds of mach_absolute_time, for measuring how long a
- * touch takes to show (tools/latency.py; the touch's own lines: drivers/input/redwood.input.c).
+ * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/hakios.input.c).
  */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+/*
+ * Boot-arg s5_fps=MS (default 1000, on; 0 turns it off): the frame-rate window. The five-second line
+ * below is printed every MS milliseconds instead (100 to 5000), preceded by one compact line that has
+ * what a scroll's frame rate is read from: frames a second, refreshes told to user space a second, the
+ * mode iOS is told in Hz (beside fb_hz, fb_120 and the divisor it comes from), how many of the touch
+ * samples in the window came from a program -- the self-test's synthetic swipe -- and whether such a
+ * finger is down. During a swipe: "frames" is the answer, "refreshes told" the ceiling this driver
+ * offers, "synthetic samples" whether the swipe reached the queue at all. A window of 240 samples a
+ * second and 60 frames is the window server's own policy, not this driver: the budget line beside it
+ * says how many of the late frames waited for neither the GPU's fence nor the copy.
+ *
+ * S8: it used to be off, so a normal boot (no selftest=1) had no line to read a finger's scroll
+ * from. It is now a one-second window by default -- one line a second, and only in a window in
+ * which a frame was drawn -- with the finger's own samples beside the synthetic ones (`screen
+ * samples`, `screen finger`), so the owner's scroll can be measured the way TEST24's synthetic
+ * one was. `s5_fps=0` turns it off.
+ */
+static TUNABLE(uint32_t, gS5Fps, "s5_fps", 5000);
+/*
+ * Boot-arg fbfps=1 (default 1; 0 turns it off): the scroll line.
+ *
+ * S5FPS says what the window in general did; a scroll is the one window that has to be read with the
+ * finger beside it, because everything below -- the touch driver's report rate, backboardd's input
+ * thread, the application's event delivery and the window server's frame rate -- is one chain whose
+ * weakest link is invisible from a total. So, in a window in which the screen's own driver posted
+ * samples (a real finger) or a program posted them (the self-test's synthetic finger), one line:
+ *
+ *   MiniIOMobileFramebuffer: fbfps: scroll 1003 ms: 118 frames (117 a second), 236 screen touch
+ *   samples (235 a second), screen finger 1, 0 synthetic touch samples, synthetic finger 0, 120
+ *   refreshes told (119 a second), mode 120 Hz; 1400 us a frame in the copy, 200 us waiting for
+ *   the GPU's fence (0 swaps with one), 0 waited for the frame before, 1 came a refresh late
+ *
+ * frames a second against screen samples a second is the answer to "does a finger-driven scroll run
+ * at the panel's rate, and if not, which end is short"; the copy and fence times beside it say
+ * whether this driver was the reason. `s5_fps=0` (or `fbfps=0`) turns it off.
+ */
+static TUNABLE(uint32_t, gFbfps, "fbfps", 1);
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -236,76 +470,32 @@ micros(uint64_t absolute)
 	return ns / 1000;
 }
 
-/*
- * Boot-arg fb_measure=1: how often the panel is really refreshed. The boot loader leaves the display controller running
- * and this driver only writes into the memory it scans, so fb_hz says how often frames are made, not how often the
- * panel shows one. The frame counter of the controller's DSI interface (SM7325's DPU: INTF_1 at 0x0ae36000,
- * INTF_FRAME_COUNT at 0xac, as Linux's catalogue for sc7280 has them) is read twice, a second apart, and the
- * difference printed. Reads only, once, a minute after the driver starts (what the kernel says in its first minute
- * does not come back with the phone's log), in a thread of its own; off by default.
- */
-static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
-#define DPU_SC7280_INTF1        0x0ae36000UL            /* SM7325 (sc7280): INTF_1, what the panel of redwood is on */
-#define INTF_TIMING_ENGINE_EN   0x000
-#define INTF_FRAME_COUNT        0x0ac
-#define INTF_LINE_COUNT         0x0b0                   /* the line the interface is scanning (Linux's dpu_hw_intf.c) */
-/*
- * Boot-arg fb_beam=0: frames written to the panel's memory whenever their beat comes, as before. The panel reads the
- * very memory this driver writes (one buffer, and it takes the scan 8.3 ms to read it, this driver 3 to write it): a
- * frame written across the line being read came out torn, a piece of the last frame and a piece of this one, moving
- * bands with doubled icons and text wherever something moved (3 November, seen on the phone and in screenshots).
- * Now each thread's share of the rows waits for the scan to have passed it and is written behind the line being read,
- * in time for the next scan to read all of the new frame: that scan shows the whole frame, nothing is ever read half
- * written. The line comes from the interface's own counter; reads only. It is looked at a minute after the driver
- * starts, with fb_measure's reads, and if it does not count as a line counter should, frames stay on their beat.
- */
-static TUNABLE(uint32_t, gBeam, "fb_beam", 0);
-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-static inline uint32_t refreshHz(void);
-
-/*
- * Boot-arg fb_intf=PHYSICAL: the registers of the display interface the panel is on, for a port. Without it the SoC the kernel
- * was configured for says (redwood_kver, CONFIG_SOC): SM7325's address read on another SoC is somebody else's registers, or an
- * abort a minute after boot, so on a SoC not known here nothing is read and frames stay on their beat.
- */
-static TUNABLE(uint64_t, gIntfPhysical, "fb_intf", 0);
-
-static vm_offset_t
-panelInterface(void)
-{
-	char version[128] = "";
-	uint64_t physical = gIntfPhysical;
-
-	if (physical == 0 && PE_parse_boot_argn("redwood_kver", version, sizeof(version)) && strnstr(version, "-sc7280-", sizeof(version)) != NULL) {
-		physical = DPU_SC7280_INTF1;
-	}
-	return physical != 0 ? ml_io_map((vm_offset_t) (physical & ~0x3fffULL), 0x4000) + (vm_offset_t) (physical & 0x3fffULL) : 0;
-}
-
-static void
-measurePanel(__unused void * arg, __unused wait_result_t wr)
-{
-	vm_offset_t intf;
-	uint32_t on, first, second;
-
-	IOSleep(60000);
-	intf = panelInterface();
-	if (intf == 0) {
-		IOLog("MiniIOMobileFramebuffer: fb_measure: no display interface known for this SoC (fb_intf=)\n");
-		return;
-	}
-	on = *(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN);
-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
-	IOSleep(1000);
-	second = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
-	IOLog("MiniIOMobileFramebuffer: the panel: DSI interface's timing engine %s, %u refreshes in one second "
-	    "(frames are made at %u a second: fb_hz)\n", (on & 1) ? "on" : "OFF", second - first, refreshHz());
-}
-
 static inline uint32_t
 refreshHz(void)
 {
-	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+	uint32_t hz = gModeHz != 0 ? gModeHz : gRefreshHz;
+
+	return hz >= 1 && hz <= 240 ? hz : kFBRefreshHz;
+}
+/*
+ * Is a frame being put on the panel just now? bsd/dev/vayu_adreno.c asks this (hakios_display_frames)
+ * before it votes the GPU down: the vote is a round trip to the GMU, the first frames after it are
+ * drawn at the lower speed, and its own messages go to the serial console from the middle of a
+ * submission (hfi_send). A frame shown in the last 100 ms says that something is moving on the screen.
+ */
+extern "C" uint32_t (*hakios_display_frames)(void);
+static uint64_t gFBLastFrameShown;              /* mach_absolute_time of the last frame copied to the panel */
+
+static uint32_t
+fbFramesNow(void)
+{
+	uint64_t last = os_atomic_load(&gFBLastFrameShown, relaxed), limit, now = mach_absolute_time();
+
+	if (last == 0) {
+		return 0;
+	}
+	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &limit);
+	return now - last < limit ? 1 : 0;
 }
 static inline uint32_t
 recStep(void)
@@ -346,15 +536,23 @@ class IOMobileFramebuffer : public IOService
 
 public:
 	IOLock *        fLock;
-	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
+	uint8_t *       fBase;                  /* current draw target buffer (front or back) */
+	uint8_t *       fStage;                 /* cached software back buffer when hardware flipping is unavailable */
+	uint8_t *       fFront;                 /* firmware scanout, only the final copy writes here */
+	uint8_t *       fBuf[2];                /* [0] = boot framebuffer, [1] = off-screen WC back buffer */
+	uint64_t        fBufPhys[2];
+	uint32_t        fShownBuf;              /* buffer VIG0 currently scans out (0 or 1) */
+	bool            fHwFlip;                /* hardware double-buffered MDP VIG0 page flip active */
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
 	MiniIOSurface * fDefaultSurface;
 	uint32_t        fSwapID;
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
+	MiniIOSurface * fScanoutShown;          /* fb_zero: the pool surface VIG0 fetches now (held), or NULL */
+	uint32_t        fScanoutFlips, fScanoutFails, fScanoutCopies;   /* fb_zero: frames flipped, flips not taken, frames copied */
 	bool            fGraphics;              /* the text console has been told to stop */
-	bool            fDisplayOn;             /* last RequestPowerChange state from CoreAnimation */
+	bool            fFrameFilter;           /* drawLayer(): filter this frame (for fb_filter=2) */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. One
@@ -364,10 +562,13 @@ public:
 	 * By default two frames may wait (boot-arg fb_queue=1: one, as before): CoreAnimation draws on a
 	 * clock of its own, and a SwapEnd held past its next tick makes that tick late, the clock going
 	 * on from there (rc.jobs.fps: 28% of the frames over 16.7 ms with two, 33% with one).
+	 * fb_queue=3 or 4 leaves more room for a GPU that answers late; fb_early=1 lets the swap go
+	 * before the waits, which is one more frame in flight without another queue place.
 	 */
 	IOLock *        fSwapLock;              /* around the next five */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	uint32_t        fSwapFence[SWAP_QUEUE]; /* ... and the GPU's last submission when each came in (MiniIOSurfaceFenceNow) */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -383,25 +584,31 @@ public:
 	 * their beat: neither a slow one nor a quick one then lands on the wrong side of it.
 	 */
 	uint64_t        fBeat;                  /* the beat the last frame was shown on */
-	vm_offset_t     fBeamIntf;              /* fb_beam: the DSI interface's registers, once they were seen to count */
-	uint32_t        fBeamLines;             /* ... lines of a scan, blanking included */
-	uint64_t        fBeamPeriod;            /* ... how long a scan takes */
-	uint64_t        fBeamScan;              /* ... when the scan that shows the frame being written begins */
-	uint64_t        fBeamShare;             /* ... how long a thread's share of the rows takes to write */
-	uint32_t        fStatScans, fStatScansMissed;   /* ... frames in time for the next scan, and those that were not */
-	/* ... for each thread's share of the rows: how many, their time, begun after the scan reached them or not done before it left them, and done after it reached them */
-	uint64_t        fStatShareTime[8];
-	uint32_t        fStatShares[8], fStatShareTorn[8], fStatShareClose[8];
-	uint32_t        fStatSettleReused;      /* ... frames not drawn again filtered: the GPU had their surface for the next frame */
 	uint64_t        fReady;                 /* when the last frame was ready to be shown */
 	uint32_t        fStatOnBeat;            /* frames that waited for a refresh, and for how long together */
-	uint32_t        fStatSettled;           /* frames drawn again, filtered, once they stood still (fb_filter=2) */
 	uint64_t        fStatBeatWait;
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
 	uint64_t        fSwapTime;              /* when the last swap was handed over */
 	uint32_t        fStatSwapsLate;         /* swaps that came more than a refresh and a quarter after the one before (and no pause) */
 	uint64_t        fStatWaiting;           /* how long frames waited for the GPU here */
+	/* the swap's own fence, and the surfaces it copied while the GPU was given them again */
+	uint32_t        fStatSwapFence;         /* swaps that waited for the fence of the last submission before them */
+	uint32_t        fStatSwapFenceLate;     /* ... that one was not done in fb_swap_fence_ms */
+	uint64_t        fStatSwapWait;          /* how long those waits took together */
+	uint64_t        fStatSurfaceWait;       /* how long the surfaces' own fences took together (MiniIOSurfaceDrawn) */
+	uint32_t        fStatRedrawn;           /* surfaces given to the GPU again while they were copied */
+	uint32_t        fStatSeedChanged;       /* surfaces locked for drawing while they were copied (no GPU needed) */
+	uint32_t        fStatToCpu;             /* surfaces taken into this processor's view before the copy */
+	/* boot-arg fb_budget (frameBudget()): the frames that came late, and whether the driver was the reason */
+	uint32_t        fBudgetFrames;          /* frames counted (those with one before them) */
+	uint32_t        fBudgetLate;            /* ... that came over FRAME_LATE_US after the one before */
+	uint32_t        fBudgetLateFence;       /* ... and waited over FENCE_LONG_US for the GPU's fence */
+	uint32_t        fBudgetLateCopy;        /* ... and spent over COPY_LONG_US in the copy */
+	uint32_t        fBudgetLateNeither;     /* ... and neither: nothing asked for this frame on time */
+	uint32_t        fBudgetFence[6];        /* every frame's fence wait: under 0.5, 1, 2, 4, 8 ms, and longer */
+	uint32_t        fBudgetCopy[6];         /* ... and its copy the same */
+	uint32_t        fBudgetFenceLongest, fBudgetCopyLongest;
 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
 	uint32_t        fStatFrames;
 	uint64_t        fStatSince, fStatDrawing;
@@ -422,29 +629,22 @@ public:
 	uint64_t        fFirstFrame, fRecFirst; /* when the first frame was shown, and the first recorded */
 	bool            fRecDone;
 	bool            fRecWrapped;            /* (rec_ring) the memory has been full once: frames go over the oldest */
-	uint64_t        fRecCost, fRecCostMax;  /* what copying the recorded frames took (mach_absolute_time), and the worst */
-	uint32_t        fRecCosted;             /* ... of how many frames: a line every 120 */
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 	void publishModes(void);
-	void publishRefresh(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
-	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
-	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
-	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t swapFence, bool filterFrame, bool settleRedraw);
+	void swapTaken(void);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
+	void reportFrameBudget(void);
+	void frameBudget(uint32_t intervalUs, uint32_t fenceUs, uint32_t copyUs);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
-	static void beamProbeMain(void * self, wait_result_t result);
-	void beamProbe(void);
-	uint64_t beamNextScan(uint64_t now);
-	void beamWait(const struct RowJob * job, int32_t lastRow);
-	void beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
 	IOLock *        fHelperLock;
@@ -471,44 +671,11 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
 /*
  * The modes of the display, the way CoreAnimation reads them (the properties TimingElements
  * and ColorElements; without a mode it draws nothing). One timing, the panel's size at
- * 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. The identifiers are what "the current mode"
- * (block 0x40) answers with.
+ * 60 Hz (boot-arg fb_hz=N: at N; fb_120=1: at 120), with one colour mode, 8-bit RGB. The
+ * identifiers are what "the current mode" (block 0x40) answers with.
  */
 #define kFBTimingID     1
 #define kFBColorID      1
-
-/*
- * The refresh the window server clocks its frames by: the property IOMFBDisplayRefresh, a dictionary of the shortest
- * interval between refreshes, the longest, and the step between them (QuartzCore, windowserver-apple-display.cpp:
- * displayMinRefreshInterval, displayRefreshStepMachTime; CoreMedia's FPSupport: displayMaxRefreshInterval,
- * displayRefreshStep). Without it CoreAnimation takes a built-in panel for a 60 Hz one whatever its timing says: the
- * mode it makes is "internal_panel (fixed)" at 60, UIScreen's maximumFramesPerSecond is 60, and frames came at 60 on
- * the 120 Hz panel (userland/src/fps_info.m, 30 October).
- * The intervals are in units of 2^-32 of a second (32.32 fixed point), not in mach_absolute_time's: given 1/120 s in
- * the phone's ticks (160000 of 19.2 MHz) CoreAnimation answered a refresh rate of 26844 a second, which is
- * 2^32 / 160000. Only the step whose name says MachTime is in ticks. This panel does not vary its rate, so all of
- * them are the one interval, fb_hz's.
- */
-void
-IOMobileFramebuffer::publishRefresh(void)
-{
-	OSDictionary * refresh = OSDictionary::withCapacity(4);
-	uint32_t told = gCARefreshHz >= 1 && gCARefreshHz <= 480 ? gCARefreshHz : refreshHz();
-	uint64_t interval = (1ULL << 32) / told, ticks;
-
-	if (refresh == NULL) {
-		return;
-	}
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / told, &ticks);
-	setNumber(refresh, "displayMinRefreshInterval", interval);
-	setNumber(refresh, "displayMaxRefreshInterval", interval);
-	setNumber(refresh, "displayRefreshStep", interval);
-	setNumber(refresh, "displayRefreshStepMachTime", ticks);
-	setProperty("IOMFBDisplayRefresh", refresh);
-	refresh->release();
-	IOLog("MiniIOMobileFramebuffer: IOMFBDisplayRefresh: %u Hz (the panel: %u), an interval of %llu (2^-32 s), %llu ticks\n",
-	    told, refreshHz(), interval, ticks);
-}
 
 void
 IOMobileFramebuffer::publishModes(void)
@@ -553,7 +720,6 @@ IOMobileFramebuffer::publishModes(void)
 
 	setProperty("TimingElements", timings);
 	setProperty("ColorElements", colors);
-	publishRefresh();
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
 	OSSafeReleaseNULL(timing);
@@ -575,16 +741,10 @@ IOMobileFramebuffer::start(IOService * provider)
 		    vinfo.v_depth);
 		return false;
 	}
-	if (gBeam != 0 && kernel_thread_start(beamProbeMain, this, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "the panel's scan: looked at");
-		thread_deallocate(thread);
-	}
-	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
-	}
 	fLock = IOLockAlloc();
+	integer_t pri = gPriority > 0 ? (integer_t)(gPriority > 95 ? 95 : gPriority) : -1;
 	fSwapLock = IOLockAlloc();
-	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
+	if (kernel_thread_start_priority(&IOMobileFramebuffer::presenterMain, this, pri, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
 	}
@@ -593,7 +753,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
 	fHelperLock = IOLockAlloc();
 	for (unsigned i = 0; i + 1 < fThreads; i++) {
-		if (panel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
+		if (kernel_thread_start_priority(&IOMobileFramebuffer::helperMain, this, pri, &thread) != KERN_SUCCESS) {
 			fThreads = i + 1;
 			break;
 		}
@@ -601,28 +761,57 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_deallocate(thread);
 	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
-	fDisplayOn = true;
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
+	fBuf[0] = fBase;
+	fBufPhys[0] = 0x9c000000ULL;
+	fBuf[1] = NULL;
+	fBufPhys[1] = 0;
+	fShownBuf = 0;
+	fHwFlip = false;
+	gBootBannerStartAbs = mach_absolute_time();
+	drawBootBanner(fBase, fPanelWidth, fPanelHeight, fRowBytes);
+	if (gHwFlip != 0 && fPanelWidth == 1080 && fPanelHeight == 2400 && fRowBytes == 4320) {
+		void * backVa = NULL;
+		uint64_t backPhys = 0;
+		uint32_t frameBytes = fPanelHeight * fRowBytes;
+
+		if (vayu_mdp_init_flip() && vayu_mdp_alloc_wcomb(frameBytes, &backVa, &backPhys)) {
+			fBuf[1] = (uint8_t *) backVa;
+			fBufPhys[1] = backPhys;
+			memcpy(fBuf[1], fBuf[0], frameBytes);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			fHwFlip = true;
+			IOLog("MiniIOMobileFramebuffer: double-buffer: active on VIG0 (front 0x%llx, back 0x%llx, %u KB)\n",
+			    fBufPhys[0], fBufPhys[1], frameBytes >> 10);
+		} else {
+			IOLog("MiniIOMobileFramebuffer: double-buffer: fallback to single buffer\n");
+		}
+	}
+	fFront = (uint8_t *) vinfo.v_baseaddr;
+	fStage = NULL;
+	{
+		uint32_t bytes = fPanelHeight * fRowBytes;
+		fStage = IONew(uint8_t, bytes);
+		if (fStage != NULL) {
+			memcpy(fStage, fFront, bytes);
+			if (fHwFlip) {
+				IOLog("MiniIOMobileFramebuffer: double-buffer: cached stage %u KB + VIG0 async flip\n", bytes >> 10);
+			} else {
+				IOLog("MiniIOMobileFramebuffer: software back buffer: %u KB, scale before scanout copy\n", bytes >> 10);
+			}
+		}
+	}
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
-	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
+	if (gFBScale != 0) {
 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
 		uint32_t scale = gFBScale;
 
-		if (gFBSubtype == 0) {
-			fWidth = kFBPointsWide * scale;
-			fHeight = kFBPointsHigh * scale;
-		} else {
-			IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
-			uint32_t subtype = gFBSubtype;
-
-			if (product != NULL) {
-				product->setProperty("artwork-device-subtype", &subtype, sizeof(subtype));
-				product->release();
-			}
-		}
+		/* 414x920 @2x (828x1840) matches the 1080x2400 (20:9) panel without vertical stretch */
+		fWidth = (scale == 2 ? 414 : kFBPointsWide) * scale;
+		fHeight = (scale == 2 ? 920 : kFBPointsHigh) * scale;
 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
 		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
 			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
@@ -637,8 +826,44 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
+	/*
+	 * A 120 Hz display: the mode (and the refresh timer) at 120, and a frame put on the panel as
+	 * rows copied rather than scaled (a scaled frame does not fit in 8.33 ms). fb_fit=1 asks for
+	 * the same picture; with fb_zero=1 the flip has no copy at all and the crop is its own.
+	 */
+	gModeHz = gFb120 != 0 ? 120 : gRefreshHz;
+	gPictureFit = gFit != 0 || gFb120 != 0;
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
+	if (gFb120 != 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_120=1: the display is said to be %u Hz; a refresh every panel frame; "
+		    "a frame copied as rows, not scaled%s\n", refreshHz(),
+		    gFbZero != 0 ? " (fb_zero=1: a whole surface is flipped, no copy at all)" : "");
+		if (!(fWidth >= fPanelWidth && fHeight >= fPanelHeight)) {
+			IOLog("MiniIOMobileFramebuffer: fb_120=1: the picture %ux%u is smaller than the panel: it is scaled, and "
+			    "120 frames a second are not to be expected\n", fWidth, fHeight);
+		}
+	}
+	/*
+	 * S8: one line at boot that says what a normal boot (no selftest=1, no fb_120/t120/s5_* on the
+	 * command line) runs at, so a log of a finger's scroll can be read without guessing which
+	 * defaults were in force. The values are the tunables' own; `fb_120=0`/`s5_fps=0` turn them off.
+	 */
+	IOLog("MiniIOMobileFramebuffer: s8: normal boot: display to iOS %u Hz (fb_120=%u, fb_hz=%u), a refresh every %u "
+	    "panel frame(s), frame window %u ms with screen touch samples in it (s5_fps=%u); copy: fb_crop=%u, "
+	    "fb_threads=%u, fb_queue=%u\n", refreshHz(), gFb120, gRefreshHz,
+	    gFb120 != 0 ? 1u : (gVsyncDivisor != 0 ? gVsyncDivisor : (gRefreshHz <= 60 ? 2u : gFBDivisor)),
+	    gS5Fps >= 100 && gS5Fps <= 5000 ? gS5Fps : 5000u, gS5Fps, gCrop, gThreads, gQueue);
+	if (gPictureFit && fWidth >= fPanelWidth && fHeight >= fPanelHeight) {
+		hakios_display_crop[0] = (fWidth - fPanelWidth) / 2;
+		hakios_display_crop[1] = (fHeight - fPanelHeight) / 2;
+		hakios_display_crop[2] = fWidth;
+		hakios_display_crop[3] = fHeight;
+		hakios_display_crop[4] = fPanelWidth;
+		os_atomic_store(&hakios_display_crop[5], fPanelHeight, release);       /* (last: the touch screen reads it first) */
+		IOLog("MiniIOMobileFramebuffer: %s: the picture's middle %ux%u, pixel for pixel (from %u, %u); no scaling\n",
+		    gFit != 0 ? "fb_fit=1" : "fb_120=1", fPanelWidth, fPanelHeight, hakios_display_crop[0], hakios_display_crop[1]);
+	}
 
 	if (gRecSeconds != 0) {
 		/* one piece of physical memory: the loader will send it over USB as it lies */
@@ -668,25 +893,13 @@ IOMobileFramebuffer::start(IOService * provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
-	setProperty("RedwoodWaitsForGPU", kOSBooleanTrue);
+	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	/* ... and for who votes the GPU down (bsd/dev/vayu_adreno.c): not while frames are going to the panel */
+	hakios_display_frames = fbFramesNow;
 	publishModes();
 	setName("disp0");
 	registerService();
 	return true;
-}
-
-/*
- * Are the first `rows` rows of a surface, `columns` 32-bit pixels of each, inside the memory it
- * has? Its stride, element height and size come from whoever made it, so they are checked here,
- * before anything reads the rows: in 64 bits, so that nothing wraps.
- */
-static bool
-surfaceHolds(const MiniIOSurface * s, uint64_t rows, uint64_t columns)
-{
-	if (rows == 0 || columns == 0) {
-		return true;
-	}
-	return (uint64_t) s->info.offset + (rows - 1) * s->info.bytesPerRow + columns * 4 <= s->info.allocSize;
 }
 
 /* Keep a small copy of the frame that is about to be shown (the surface is the whole screen). */
@@ -702,10 +915,6 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 		fFirstFrame = now;
 	}
 	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight) {
-		return;
-	}
-	/* a surface whose rows do not fit in its memory is not read */
-	if (!surfaceHolds(s, fHeight, fWidth)) {
 		return;
 	}
 	absolutetime_to_nanoseconds(now - fFirstFrame, &since_first);
@@ -748,16 +957,6 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 		}
 	}
 	fRecUsed += frame_size;
-	/* what the copy cost: it runs in the display's thread, between one frame and the next */
-	now = mach_absolute_time() - now;
-	fRecCost += now;
-	fRecCostMax = now > fRecCostMax ? now : fRecCostMax;
-	if (++fRecCosted == 120) {
-		IOLog("MiniIOMobileFramebuffer: recording a frame took %llu us on average, %llu at worst (the last 120)\n",
-		    micros(fRecCost) / 120, micros(fRecCostMax));
-		fRecCost = fRecCostMax = 0;
-		fRecCosted = 0;
-	}
 	if (!fRecWrapped) {
 		header->frames++;
 		loader_recording[1] = fRecUsed;
@@ -798,6 +997,17 @@ blend(uint32_t a, uint32_t b, uint32_t w)
  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
  * kept within the first and the last.
  */
+/* Two adjacent BGRA pixels, same vertical weight, four 16-bit lanes per multiply.
+ * Each lane's weighted sum is <= 65280, so no carry can cross into its neighbour. */
+static inline uint64_t
+blend_pair(uint64_t a, uint64_t b, uint32_t w)
+{
+ const uint64_t mask = 0x00ff00ff00ff00ffULL;
+ uint64_t rb = (((a & mask) * (256 - w) + (b & mask) * w) >> 8) & mask;
+ uint64_t ga = (((a >> 8 & mask) * (256 - w) + (b >> 8 & mask) * w)) & (mask << 8);
+ return rb | ga;
+}
+
 static inline int64_t
 sample_at(int64_t i, int64_t in, int64_t out)
 {
@@ -811,16 +1021,11 @@ sample_at(int64_t i, int64_t in, int64_t out)
  * scaling a whole frame takes one processor some 9 ms, so with boot-arg fb_threads=N it is shared
  * out between N of them, each with rows of its own and a row of blending of its own.
  */
-/* A layer's rectangle on the panel, in pixels, further out than this is not drawn (the panel is a few thousand wide). */
-#define DST_LIMIT       (1 << 24)
-
 struct RowJob {
 	const uint8_t * pixels;
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
-	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
 	bool            filter, unscaled;
-	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins (0: write at once) */
 };
 
 void
@@ -841,8 +1046,8 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
 		if (job->unscaled) {
-			/* not scaled at all */
-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+			/* not scaled at all: the columns on the panel, cx0 to cx1 */
+			memcpy(to + cx0, pixels + (size_t) (sy + y - py0) * stride + (size_t) (sx + cx0 - px0) * 4, (size_t) (cx1 - cx0) * 4);
 			continue;
 		}
 		if (filter) {
@@ -858,10 +1063,17 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 
 				uint32_t * __restrict mixed = blendRow;
 
-				for (uint32_t c = first; c <= last; c++) {
+				uint32_t c = first;
+				for (; c < last; c += 2) {
+					uint64_t a, b, value;
+					memcpy(&a, upper + c, sizeof(a));
+					memcpy(&b, lower + c, sizeof(b));
+					value = a == b ? a : blend_pair(a, b, weight);
+					memcpy(mixed + c, &value, sizeof(value));
+				}
+				if (c <= last) {
 					uint32_t a = upper[c], b = lower[c];
-
-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
+					mixed[c] = a == b ? a : blend(a, b, weight);
 				}
 				from = blendRow;
 			}
@@ -885,16 +1097,49 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (filter) {
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
-			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t)(cx1 - cx0);
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
-				uint32_t c = column[i], w = weights[i], a = from[c];
+			if ((fBase == fFront || fHwFlip) && n <= 1080) {
+				uint32_t outRow[1080];
+				for (uint32_t i = 0; i < n; i++) {
+					uint32_t c = column[i], w = weights[i], a = from[c];
 
-				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+					outRow[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+				}
+				memcpy(to + cx0, outRow, (size_t)n * 4);
+			} else {
+				uint32_t * __restrict out = to + cx0;
+
+				for (uint32_t i = 0; i < n; i++) {
+					uint32_t c = column[i], w = weights[i], a = from[c];
+
+					out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+				}
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			const uint32_t * __restrict column = fColumn + cx0;
+			uint32_t * __restrict out = to + cx0;
+			int32_t n = cx1 - cx0;
+			int32_t i = 0;
+
+			if (((uintptr_t)out & 7) != 0 && i < n) {
+				out[0] = from[column[0]];
+				i++;
+			}
+			for (; i + 3 < n; i += 4) {
+				uint64_t p0 = (uint64_t)from[column[i]] | ((uint64_t)from[column[i + 1]] << 32);
+				uint64_t p1 = (uint64_t)from[column[i + 2]] | ((uint64_t)from[column[i + 3]] << 32);
+
+				*(uint64_t *)(out + i) = p0;
+				*(uint64_t *)(out + i + 2) = p1;
+			}
+			for (; i + 1 < n; i += 2) {
+				uint64_t pair = (uint64_t)from[column[i]] | ((uint64_t)from[column[i + 1]] << 32);
+
+				*(uint64_t *)(out + i) = pair;
+			}
+			if (i < n) {
+				out[i] = from[column[i]];
 			}
 		}
 	}
@@ -924,148 +1169,17 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		job = fb->fHelperJob;
 		IOLockUnlock(fb->fHelperLock);
 		/* share index + 1 of fThreads (the presenter takes share 0) */
-		rows = job->ry1 - job->ry0;
-		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
-		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+		rows = job->py1 - job->py0;
+		y0 = job->py0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
-		fb->beamWait(job, y1);
-		{
-			uint64_t began = mach_absolute_time();
-
-			fb->drawRows(job, y0, y1, blend);
-			fb->beamShareDone(job, index + 1, y0, y1, began);
-		}
+		fb->drawRows(job, y0, y1, blend);
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
 		if (fb->fHelpersBusy == 0) {
 			IOLockWakeup(fb->fHelperLock, &fb->fHelpersBusy, true);
 		}
 		IOLockUnlock(fb->fHelperLock);
-	}
-}
-
-/* fb_beam: whether the interface's counters count as they should, and how many lines and how long a scan is. */
-void
-IOMobileFramebuffer::beamProbeMain(void * self, wait_result_t result __unused)
-{
-	((IOMobileFramebuffer *) self)->beamProbe();
-}
-
-void
-IOMobileFramebuffer::beamProbe(void)
-{
-	vm_offset_t intf;
-	uint32_t first, frames, line, lines = 0, smallest = ~0u;
-	uint64_t began, ended, until;
-
-	IOSleep(60000);
-	intf = panelInterface();
-	if (intf == 0) {
-		IOLog("MiniIOMobileFramebuffer: fb_beam: no display interface known for this SoC (fb_intf=): frames stay on their beat\n");
-		return;
-	}
-	if (!(*(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN) & 1)) {
-		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's timing engine is off: frames stay on their beat\n");
-		return;
-	}
-	/* a whole number of scans, from one frame's start to another's */
-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
-	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
-	until += mach_absolute_time();
-	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == first && mach_absolute_time() < until) {
-	}
-	began = mach_absolute_time();
-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
-	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &until);
-	until += began;
-	while (mach_absolute_time() < until) {
-		line = *(volatile uint32_t *)(intf + INTF_LINE_COUNT);
-		lines = line > lines ? line : lines;
-		smallest = line < smallest ? line : smallest;
-	}
-	IOSleep(450);
-	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
-	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
-	until += mach_absolute_time();
-	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == frames && mach_absolute_time() < until) {
-	}
-	ended = mach_absolute_time();
-	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT) - first;
-	if (frames == 0 || lines < fPanelHeight || lines > fPanelHeight * 2 || smallest > fPanelHeight / 4) {
-		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's counters do not count as they should (%u frames, lines %u to %u): "
-		    "frames stay on their beat\n", frames, smallest, lines);
-		return;
-	}
-	fBeamLines = lines + 1;
-	fBeamPeriod = (ended - began) / frames;
-	absolutetime_to_nanoseconds(fBeamPeriod, &began);
-	IOLog("MiniIOMobileFramebuffer: fb_beam: the panel's scan is %u lines, %llu us: frames are written behind it from now on\n",
-	    fBeamLines, began / NSEC_PER_USEC);
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	fBeamIntf = intf;
-}
-
-/* When the next scan the frame can be whole for begins: the first share has to be written before that scan reaches it. */
-uint64_t
-IOMobileFramebuffer::beamNextScan(uint64_t now)
-{
-	uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
-	uint64_t scan = now - fBeamPeriod * (line < fBeamLines ? line : fBeamLines - 1) / fBeamLines + fBeamPeriod;
-	/*
-	 * The first share is written from its top down about as fast as the scan reads it, so it may begin just before the
-	 * scan does: by what it takes longer than the scan takes over the same rows, and a little. (Its whole time as a
-	 * margin lost a frame in eight: each too late for one scan waits for the next, and all behind it with it.)
-	 */
-	uint64_t over = fThreads != 0 ? fBeamPeriod / fThreads : 0;
-	uint64_t margin = (fBeamShare > over ? fBeamShare - over : 0) + fBeamPeriod / 16;
-	bool missed = false;
-
-	if (now + margin > scan) {
-		scan += fBeamPeriod;
-		missed = true;
-	}
-	/* (one frame a scan: the last frame's scan has its own) */
-	while (fBeamScan != 0 && scan < fBeamScan + fBeamPeriod / 2) {
-		scan += fBeamPeriod;
-	}
-	fStatScans++;
-	fStatScansMissed += missed;
-	return scan;
-}
-
-/* fb_beam: a share of the rows that ends at lastRow waits for the scan before the frame's to have passed it. */
-void
-IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t lastRow)
-{
-	if (job->scan != 0) {
-		/* (the lines of the blanking are counted before the first row, as far as one can tell: taken as a margin either way) */
-		uint64_t lines = (uint64_t) lastRow + (fBeamLines - fPanelHeight);
-		uint64_t passed = job->scan - fBeamPeriod + fBeamPeriod * lines / fBeamLines;
-
-		if (mach_absolute_time() < passed) {
-			clock_delay_until(passed);
-		}
-	}
-}
-
-/* fb_beam: what a share of the rows did against the scan it is for (a frame torn at the share's edge is seen here, not in a screenshot). */
-void
-IOMobileFramebuffer::beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began)
-{
-	uint64_t now = mach_absolute_time();
-
-	__atomic_fetch_add(&fStatShareTime[share], now - began, __ATOMIC_RELAXED);
-	__atomic_fetch_add(&fStatShares[share], 1, __ATOMIC_RELAXED);
-	if (job->scan != 0) {
-		uint64_t blank = fBeamLines - fPanelHeight;
-		uint64_t top = job->scan + fBeamPeriod * ((uint64_t) firstRow + blank) / fBeamLines;
-		uint64_t bottom = job->scan + fBeamPeriod * ((uint64_t) lastRow + blank) / fBeamLines;
-
-		if (began > top || now > bottom) {
-			__atomic_fetch_add(&fStatShareTorn[share], 1, __ATOMIC_RELAXED);
-		} else if (now > top) {
-			__atomic_fetch_add(&fStatShareClose[share], 1, __ATOMIC_RELAXED);
-		}
 	}
 }
 
@@ -1080,7 +1194,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1;
-	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
+	bool filter = fFrameFilter;
 	RowJob job;
 
 	if (sw <= 0 || sh <= 0) {
@@ -1096,31 +1210,37 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
 		return;
 	}
-	/* the rows and columns named must be in the surface's memory, whatever stride and size it was made with */
-	if (!surfaceHolds(s, (uint32_t) (sy + sh), (uint32_t) (sx + sw))) {
-		return;
-	}
-	/*
-	 * the rectangle on the panel, worked out in 64 bits: the request's numbers are the caller's, and a
-	 * rectangle of billions of rows is not drawn (nor looked at row by row)
-	 */
-	int64_t qx0 = (int64_t) dx * fPanelWidth / fWidth;
-	int64_t qy0 = (int64_t) dy * fPanelHeight / fHeight;
-	int64_t qx1 = ((int64_t) dx + dw) * fPanelWidth / fWidth;
-	int64_t qy1 = ((int64_t) dy + dh) * fPanelHeight / fHeight;
+	/* the rectangle on the panel */
+	if (gCrop && sx == 0 && sy == 0 && sw == (int32_t) s->info.width && sh == (int32_t) s->info.height &&
+	    dx <= 0 && dy <= 0 && dx + dw >= fWidth && dy + dh >= fHeight &&
+	    sw >= (int32_t) fPanelWidth && sh >= (int32_t) fPanelHeight &&
+	    sw - (int32_t) fPanelWidth <= 64 && sh - (int32_t) fPanelHeight <= 64) {
+		static bool logged;
+		int32_t left = (sw - (int32_t) fPanelWidth) / 2, top = (sh - (int32_t) fPanelHeight) / 2;
 
-	if (qx0 < -DST_LIMIT || qy0 < -DST_LIMIT || qx1 > DST_LIMIT || qy1 > DST_LIMIT) {
-		return;
+		px0 = sx - left;
+		py0 = sy - top;
+		px1 = px0 + sw;
+		py1 = py0 + sh;
+		if (!logged) {
+			logged = true;
+			IOLog("MiniIOMobileFramebuffer: fb_crop=1: the middle %ux%u of a %dx%d picture, pixel for pixel "
+			    "(%d columns and %d rows cropped)\n", fPanelWidth, fPanelHeight, sw, sh, left, top);
+		}
+	} else if (gPictureFit && fWidth >= fPanelWidth && fHeight >= fPanelHeight) {
+		int32_t left = (int32_t) (fWidth - fPanelWidth) / 2, top = (int32_t) (fHeight - fPanelHeight) / 2;
+
+		px0 = dx - left;
+		py0 = dy - top;
+		px1 = dx + dw - left;
+		py1 = dy + dh - top;
+	} else {
+		px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
+		py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
+		px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
+		py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
 	}
-	px0 = (int32_t) qx0;
-	py0 = (int32_t) qy0;
-	px1 = (int32_t) qx1;
-	py1 = (int32_t) qy1;
 	if (px1 <= px0 || py1 <= py0) {
-		return;
-	}
-	/* nothing of it on the panel: nothing to draw (and the columns below are only worked out for ones that are) */
-	if (px1 <= 0 || px0 >= (int32_t) fPanelWidth || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
 		return;
 	}
 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
@@ -1135,24 +1255,14 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 		fBlendRowSize = (uint32_t) sw;
 		fBlendRow = IONew(uint32_t, fBlendRowSize);
-		bool allocated = fBlendRow != NULL;
-
 		for (unsigned i = 0; i + 1 < fThreads; i++) {
 			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
-			allocated = allocated && fHelperBlend[i] != NULL;
-		}
-		if (!allocated) {
-			/* every array that did get made is given back at the size it was made with, so that no later growth frees one with the wrong size */
-			if (fBlendRow != NULL) {
+			if (fHelperBlend[i] == NULL && fBlendRow != NULL) {
 				IODelete(fBlendRow, uint32_t, fBlendRowSize);
 				fBlendRow = NULL;
 			}
-			for (unsigned i = 0; i + 1 < fThreads; i++) {
-				if (fHelperBlend[i] != NULL) {
-					IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
-					fHelperBlend[i] = NULL;
-				}
-			}
+		}
+		if (fBlendRow == NULL) {
 			fBlendRowSize = 0;
 		}
 	}
@@ -1160,6 +1270,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	/* which pixel of a source row each pixel of a panel row takes: worked out once, not 2.6 million times */
 	cx0 = px0 < 0 ? 0 : px0;
 	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
+	/* Fully off-screen animation layers have no column map. Do not dispatch rows:
+	 * drawRows' bilinear path reads the first/last visible column. */
+	if (cx1 <= cx0 || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
+		return;
+	}
 	for (int32_t x = cx0; x < cx1; x++) {
 		if (filter) {
 			int64_t at = sample_at(x - px0, sw, px1 - px0);
@@ -1182,13 +1297,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.py1 = py1;
 	job.cx0 = cx0;
 	job.cx1 = cx1;
-	job.ry0 = py0 < 0 ? 0 : py0;
-	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
 	job.filter = filter;
-	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
-	job.scan = fSettling ? 0 : fBeamScan;
-	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
-		drawRows(&job, job.ry0, job.ry1, fBlendRow);
+	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;   /* (clipped to the panel in drawRows) */
+	/* Small layers cost less to copy here than to wake and join every helper.
+	 * Bound by visible pixels; large animation frames still use all configured helpers. */
+	uint64_t visiblePixels = (uint64_t) (cx1 - cx0) * (py1 - py0);
+	if (fThreads <= 1 || visiblePixels <= 65536 || fDiff || fHelpersStarted + 1 < fThreads) {
+		drawRows(&job, py0, py1, fBlendRow);
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -1198,18 +1313,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
-	{
-		int32_t last = job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads);
-		uint64_t wrote;
-
-		beamWait(&job, last);
-		wrote = mach_absolute_time();
-		drawRows(&job, job.ry0, last, fBlendRow);
-		beamShareDone(&job, 0, job.ry0, last, wrote);
-		wrote = mach_absolute_time() - wrote;
-		/* (on the average, lately: one preempted now and then is no reason to give up a scan every time) */
-		fBeamShare += (int64_t) (wrote - fBeamShare) / 8;
-	}
+	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -1255,6 +1359,75 @@ IOMobileFramebuffer::reportFrameTimes(void)
 	fFramePauses = fFrameLongest = 0;
 }
 
+/* The bucket of a time in microseconds: under 0.5, 1, 2, 4, 8 ms, and longer (6). */
+static unsigned
+timeBucket(uint32_t us)
+{
+	static const uint32_t limits[] = { 500, 1000, 2000, 4000, 8000 };
+
+	for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+		if (us < limits[i]) {
+			return i;
+		}
+	}
+	return sizeof(limits) / sizeof(limits[0]);
+}
+
+/*
+ * One frame's three times, for the five-second line (fb_budget=0: not called). `intervalUs` is 0 for
+ * the first frame after a pause or the driver's start: it has no frame before it to be late after.
+ * Called with fLock held.
+ */
+void
+IOMobileFramebuffer::frameBudget(uint32_t intervalUs, uint32_t fenceUs, uint32_t copyUs)
+{
+	bool fenceLong = fenceUs > FENCE_LONG_US;
+	bool copyLong = copyUs > COPY_LONG_US;
+
+	fBudgetFence[timeBucket(fenceUs)]++;
+	fBudgetCopy[timeBucket(copyUs)]++;
+	fBudgetFenceLongest = fenceUs > fBudgetFenceLongest ? fenceUs : fBudgetFenceLongest;
+	fBudgetCopyLongest = copyUs > fBudgetCopyLongest ? copyUs : fBudgetCopyLongest;
+	if (intervalUs == 0) {
+		return;
+	}
+	fBudgetFrames++;
+	if (intervalUs > FRAME_LATE_US) {
+		fBudgetLate++;
+		fBudgetLateFence += fenceLong;
+		fBudgetLateCopy += copyLong;
+		fBudgetLateNeither += !fenceLong && !copyLong;
+	}
+}
+
+/*
+ * What the last five seconds' late frames were waiting for. The line to read first when a display
+ * that should run at 120 runs at 60: "of those %u neither" counts the frames that nothing in this
+ * driver and nothing in the GPU held up -- the window server simply did not ask for them on time.
+ */
+void
+IOMobileFramebuffer::reportFrameBudget(void)
+{
+	const uint32_t * f = fBudgetFence;
+	const uint32_t * c = fBudgetCopy;
+
+	if (gBudget == 0 || fBudgetFrames == 0) {
+		return;
+	}
+	IOLog("MiniIOMobileFramebuffer: the frames that came late: %u of %u over %u ms; of those, %u waited over %u ms for "
+	    "the GPU's fence, %u spent over %u ms in the copy, %u neither\n", fBudgetLate, fBudgetFrames, FRAME_LATE_US / 1000,
+	    fBudgetLateFence, FENCE_LONG_US / 1000, fBudgetLateCopy, COPY_LONG_US / 1000, fBudgetLateNeither);
+	IOLog("MiniIOMobileFramebuffer: the fence wait: %u %u %u %u %u %u frames under 0.5/1/2/4/8 ms and longer (the longest "
+	    "%u us); the copy: %u %u %u %u %u %u (the longest %u us); the surfaces' own fences: %llu us a frame\n", f[0], f[1],
+	    f[2], f[3], f[4], f[5], fBudgetFenceLongest, c[0], c[1], c[2], c[3], c[4], c[5], fBudgetCopyLongest,
+	    fStatFrames != 0 ? fStatSurfaceWait / fStatFrames / NSEC_PER_USEC : 0);
+	bzero(fBudgetFence, sizeof(fBudgetFence));
+	bzero(fBudgetCopy, sizeof(fBudgetCopy));
+	fBudgetFrames = fBudgetLate = fBudgetLateFence = fBudgetLateCopy = fBudgetLateNeither = 0;
+	fBudgetFenceLongest = fBudgetCopyLongest = 0;
+	fStatSurfaceWait = 0;
+}
+
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
@@ -1268,7 +1441,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
 	if (gTouchLat) {
-		redwood_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
+		hakios_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
 	}
 	IOLockLock(fSwapLock);
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
@@ -1288,8 +1461,15 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopyForDisplay(sid) : NULL;
 	}
+	/*
+	 * The GPU's last submission as of this swap: the frame is presented no sooner than that, whatever
+	 * the submission named. Taken here, in SwapEnd's own order with the submissions of the program that
+	 * made the frame, and not later on the presenter's thread, where a submission of the next frame
+	 * would be in it too.
+	 */
+	fSwapFence[slot] = MiniIOSurfaceFenceNow();
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
@@ -1305,154 +1485,197 @@ void
 IOMobileFramebuffer::presenter(void)
 {
 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
-	MiniIOSurface * surfaces[SWAP_LAYERS] = { NULL };
-	bool unsettled = false;                 /* the frame on the panel was drawn unfiltered, and its surfaces are held */
-	uint64_t lastFrame = 0, settleTime;
-	unsigned fastFrames = 0;
-	uint32_t shownDrawn[SWAP_LAYERS] = { 0 };       /* what the GPU had last been asked to draw into the surfaces on the panel */
+	static uint8_t settleSwap[SWAP_SIZE];
+	MiniIOSurface * surfaces[SWAP_LAYERS];
+	MiniIOSurface * settleSurfaces[SWAP_LAYERS] = { NULL };
+	uint32_t settleSeeds[SWAP_LAYERS] = { 0 };
+	uint64_t settleGapAbs = 0, lastSwapAt = 0;
+	bool needSettle = false;
 
-	nanoseconds_to_absolutetime(SETTLE_MS * NSEC_PER_MSEC, &settleTime);
-
+	nanoseconds_to_absolutetime(100ULL * NSEC_PER_MSEC, &settleGapAbs);
 	for (;;) {
+		uint32_t swapFence = 0;
+		bool gotSwap = false;
+
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
-			uint64_t deadline;
-
-			if (!unsettled) {
+			if (needSettle && !os_atomic_load(&hakios_display_is_off, relaxed)) {
+				AbsoluteTime settleDeadline = mach_absolute_time() + settleGapAbs;
+				if (IOLockSleepDeadline(fSwapLock, fSwap, settleDeadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+				    fSwapsWaiting == 0) {
+					break;
+				}
+			} else {
 				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
-				continue;
 			}
-			clock_interval_to_deadline(SETTLE_MS, NSEC_PER_MSEC, &deadline);
-			if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fSwapsWaiting == 0) {
-				IOLockUnlock(fSwapLock);
-				/* the frame's surfaces again, by their IDs: they were let go of as soon as the frame was on the panel */
-				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-					uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+		}
+		if (fSwapsWaiting > 0) {
+			memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+			memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+			swapFence = fSwapFence[fSwapFirst];
+			gotSwap = true;
+		}
+		IOLockUnlock(fSwapLock);
+		if (!gotSwap) {
+			bool valid = !os_atomic_load(&hakios_display_is_off, relaxed);
 
-					surfaces[layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+			for (unsigned layer = 0; valid && layer < SWAP_LAYERS; layer++) {
+				if (settleSurfaces[layer] != NULL && settleSurfaces[layer]->shared()->seed != settleSeeds[layer]) {
+					valid = false;
 				}
-				/*
-				 * Not from a surface the GPU has been asked to draw into since: CoreAnimation has it back, and the
-				 * next frame in it half drawn, tile by tile, is what the panel would get (bands of the picture with
-				 * pieces missing, at the start of a gesture; the next frame comes in a moment anyway).
-				 */
-				{
-					bool reused = false;
+			}
+			if (valid) {
+				show(settleSwap, settleSurfaces, 0, true, true);
+			}
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				if (settleSurfaces[layer] != NULL) {
+					settleSurfaces[layer]->release();
+					settleSurfaces[layer] = NULL;
+				}
+			}
+			needSettle = false;
+			continue;
+		}
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (settleSurfaces[layer] != NULL) {
+				settleSurfaces[layer]->release();
+				settleSurfaces[layer] = NULL;
+			}
+		}
+		needSettle = false;
+		bool filterFrame = gFilter != 0;
+		if (gFilter == 2) {
+			uint64_t now = mach_absolute_time();
+			bool animating = (lastSwapAt != 0 && now - lastSwapAt < settleGapAbs);
 
-					for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-						reused = reused || (surfaces[layer] != NULL && surfaces[layer]->drawn != shownDrawn[layer]);
-					}
-					if (reused) {
-						fStatSettleReused++;
-					} else {
-						settle(swap, surfaces);
-					}
-				}
+			lastSwapAt = now;
+			filterFrame = !animating;
+			if (!filterFrame) {
+				memcpy(settleSwap, swap, SWAP_SIZE);
 				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 					if (surfaces[layer] != NULL) {
-						MiniIOSurfaceDrop(surfaces[layer]);
-						surfaces[layer] = NULL;
+						surfaces[layer]->retain();
+						settleSurfaces[layer] = surfaces[layer];
+						settleSeeds[layer] = surfaces[layer]->shared()->seed;
 					}
 				}
-				unsettled = false;
-				IOLockLock(fSwapLock);
+				needSettle = true;
 			}
 		}
-		IOLockUnlock(fSwapLock);
-		/* the frame before is done with now, settled or not */
+		show(swap, surfaces, swapFence, filterFrame, false);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
-				MiniIOSurfaceDrop(surfaces[layer]);
-				surfaces[layer] = NULL;
-			}
-		}
-		IOLockLock(fSwapLock);
-		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
-		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
-		IOLockUnlock(fSwapLock);
-		{
-			uint64_t now = mach_absolute_time();
-
-			fastFrames = lastFrame != 0 && now - lastFrame <= settleTime ? fastFrames + 1 : 0;
-			fFilterFrame = fastFrames < FAST_FRAMES;
-			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
-			}
-			show(swap, surfaces);
-			lastFrame = mach_absolute_time();
-		}
-		unsettled = gFilter == 2 && !fFilterFrame;
-		/*
-		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
-		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
-		 * waited for its beat (up to a refresh) -- its swaps came 9.6 ms apart at the median, not 8.3 (3 November,
-		 * touch_lat=1). The filtered frame once they stop (fb_filter=2) takes them again by their IDs.
-		 */
-		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-			if (surfaces[layer] != NULL) {
-				MiniIOSurfaceDrop(surfaces[layer]);
-				surfaces[layer] = NULL;
+				MiniIOSurfaceDisplayDone(surfaces[layer]);
 			}
 		}
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}
 }
 
-/*
- * The frame on the panel once more, filtered (fb_filter=2): the same layers from the same surfaces where show() put
- * them, nothing else (no turn to wait for, no swap to hand on, nothing counted). Its surfaces were held since.
- */
+/* The swap at the head of the queue is the presenter's own now: the one after it may be handed over. */
 void
-IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::swapTaken(void)
 {
-	int32_t src[4], dst[4];
-
-	if (!fDisplayOn || !fGraphics) {
-		return;
-	}
-	fSettling = true;
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		MiniIOSurface * s = surfaces[layer];
-
-		if (s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
-			continue;
-		}
-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
-		drawLayer(s, src, dst);
-	}
-	fSettling = false;
-	fStatSettled++;
+	IOLockLock(fSwapLock);
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, false);
+	IOLockUnlock(fSwapLock);
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t swapFence, bool filterFrame, bool settleRedraw)
 {
-	/* The real panel power rail is owned by ABL on this port. Honour iOS's power request
-	 * at the framebuffer boundary so a lock actually blanks the panel and the next frame
-	 * after wake restores it. */
-	if (!fDisplayOn) {
-		return;
-	}
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
+	uint32_t fenceUs = 0, copyUs = 0, intervalUs = 0;
+	bool early = gEarly != 0;
 	bool report;
 
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+	fFrameFilter = filterFrame;
+	if (!settleRedraw && early) {
+		/* (fb_early=1: SwapEnd is not held behind the waits below) */
+		swapTaken();
+	}
+
+	/*
+	 * The swap's own fence first: the GPU's last submission when the swap came in. A frame is not to be
+	 * copied before the core has finished what the program that made it had given the core by then --
+	 * whether the submission named the surface or not (MiniIOSurfaceFenceNow). Then, surface by surface,
+	 * the fence of the last submission that named that surface, which is the longer wait of the two when
+	 * a frame was drawn in more than one submission.
+	 */
+	if (!settleRedraw && swapFence != 0) {
+		uint64_t fenceBegan = mach_absolute_time(), fenceDone;
+		bool done = MiniIOSurfaceFenceDone(swapFence, gSwapFenceMs);
+
+		fenceDone = mach_absolute_time();
+		fStatSwapWait += fenceDone - fenceBegan;
+		fenceUs = (uint32_t) micros(fenceDone - fenceBegan);
+		if (!done) {
+			fStatSwapFenceLate++;
+			if (fStatSwapFenceLate <= 4) {
+				IOLog("MiniIOMobileFramebuffer: swap %u: submission %u, the GPU's last when it came, is not done "
+				    "after %u ms; the frame is copied as it is\n", swapWord(swap, SWAP_ID), swapFence, gSwapFenceMs);
+			}
 		}
+	}
+	fStatSwapFence += !settleRedraw && swapFence != 0;       /* (how many swaps had a GPU fence at all: 0 = the GPU draws none of this) */
+	if (!settleRedraw) {
+		uint64_t surfacesBegan = mach_absolute_time();
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
+		}
+		fStatSurfaceWait += mach_absolute_time() - surfacesBegan;
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	fBeamScan = fBeamIntf != 0 ? beamNextScan(began) : 0;
-	if (fBeamIntf != 0) {
-		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
-		fStatOnBeat++;
+	/* fb_zero: one surface of the scanout pool, the whole of it, in layer 0 alone */
+	uint64_t zero_phys = 0;
+	uint32_t zero_stride = 0;
+	bool zero = gFbZero && surfaces[0] != NULL && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
+	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0]->info.width == 1125 && surfaces[0]->info.height == 2436 &&
+	    MiniIOSurfaceScanout(surfaces[0], &zero_phys, &zero_stride);
+	uint64_t (*panel_next)(uint64_t) = os_atomic_load(&hakios_vsync_next, acquire);
+
+	uint64_t (*panel_frame)(void) = os_atomic_load(&hakios_vsync_frame, acquire);
+	uint64_t panel_period = panel_frame != NULL ? panel_frame() : 0, panel_beat = 0;
+
+	uint32_t drawIdx = fHwFlip ? (fShownBuf ^ 1u) : 0u;
+
+	if (!zero && fStage != NULL) {
+		fBase = fStage;
+	} else if (zero) {
+		/* (no beat to wait for: the flush is taken at the panel's next frame start by itself) */
+	} else if (fHwFlip) {
+		/* Double-buffered off-screen draw: prepare inactive buffer and flip atomically at VBlank below. */
+		fBase = fBuf[drawIdx];
+		int32_t d0[4];
+		memcpy(d0, swap + SWAP_DEST(0), sizeof(d0));
+		bool full0 = surfaces[0] != NULL && swapWord(swap, SWAP_SURFACE(0)) != 0 &&
+		    (d0[2] <= 0 || d0[3] <= 0 ||
+		     (d0[0] <= 0 && d0[1] <= 0 && d0[0] + d0[2] >= (int32_t)fWidth && d0[1] + d0[3] >= (int32_t)fHeight));
+		if (!full0) {
+			memcpy(fBuf[drawIdx], fBuf[fShownBuf], (size_t)fPanelHeight * fRowBytes);
+		}
+	} else if (gOnTheBeat && panel_next != NULL && panel_period != 0 && (panel_beat = panel_next(began)) != 0) {
+		/*
+		 * Single-buffer fallback: wait for the next hardware VBlank before writing scanout memory.
+		 */
+		if (gFb120 == 0 || panel_beat - began < panel_period / 2) {
+			clock_delay_until(panel_beat);
+			fStatOnBeat++;
+			fStatBeatWait += mach_absolute_time() - began;
+			began = mach_absolute_time();
+		}
+		fBeat = panel_beat;
 	} else if (gOnTheBeat) {
 		uint64_t period, aim, next;
 
@@ -1478,25 +1701,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	shown = began;
-	/* its turn has come: the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
-	if (fLastFrame != 0) {
-		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
-		nanos /= NSEC_PER_MSEC;
-		if (nanos >= FRAME_PAUSE) {
-			fFramePauses++;
-		} else {
-			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
-			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
+	if (!settleRedraw) {
+		if (fLastFrame != 0) {
+			uint64_t gap;
+
+			absolutetime_to_nanoseconds(began - fLastFrame, &gap);
+			intervalUs = (uint32_t) (gap / NSEC_PER_USEC);
+			nanos = gap / NSEC_PER_MSEC;
+			if (nanos >= FRAME_PAUSE) {
+				fFramePauses++;
+			} else {
+				fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
+				fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
+			}
 		}
+		fLastFrame = began;
 	}
-	fLastFrame = began;
-	report = fSwapsShown < 8;
+	report = !settleRedraw && fSwapsShown < 8;
 	if (report) {
 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
@@ -1509,7 +1731,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 		layers |= sid != 0 ? 1u << layer : 0;
 		/* the frames' surfaces: is it a few, in turn? */
-		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+		for (unsigned i = 0; !settleRedraw && layer == 0 && sid != 0 && i < 8; i++) {
 			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
 				fStatSurfaces[i] = sid;
 				break;
@@ -1518,6 +1740,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
+				if (fScanoutShown != NULL) {
+					vayu_mdp_unscanout();   /* (the black goes into the boot framebuffer: VIG0 must show it) */
+					fScanoutShown->release();
+					fScanoutShown = NULL;
+					fShownBuf = 0;
+				}
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
@@ -1538,31 +1766,147 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (s == NULL) {
 			continue;
 		}
-		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+		if (zero && layer == 0) {
 			if (!fGraphics) {
-				/* The first picture replaces the boot logo. Clear the loader's framebuffer before
-				 * drawing so a stale ABL/BootUI frame cannot remain visible above the first swap. */
-				if (fBase != NULL) {
-					bzero(fBase, (size_t) fPanelHeight * fRowBytes);
+				fGraphics = true;
+				PE_initialize_console(NULL, kPEGraphicsMode);
+			}
+			if (vayu_mdp_scanout(zero_phys, zero_stride, (1125 - 1080) / 2, (2436 - 2400) / 2)) {
+				MiniIOSurface * was = fScanoutShown;
+
+				s->retain();
+				fScanoutShown = s;      /* held while VIG0 fetches it */
+				if (was != NULL) {
+					was->release(); /* (the flush is taken: VIG0 no longer reads it) */
 				}
+				if (fScanoutFlips++ == 0) {
+					IOLog("MiniIOMobileFramebuffer: fb_zero: surface %u flipped onto the panel, no copy (phys 0x%llx, %u a row, "
+					    "the centre 1080x2400)\n", sid, zero_phys, zero_stride);
+				}
+				continue;
+			}
+			if (fScanoutFails++ < 4) {
+				IOLog("MiniIOMobileFramebuffer: fb_zero: the flip to surface %u was not taken; copied instead\n", sid);
+			}
+		}
+		if (fScanoutShown != NULL) {
+			vayu_mdp_unscanout();   /* VIG0 back on the boot framebuffer before it is drawn into */
+			fScanoutShown->release();
+			fScanoutShown = NULL;
+			fShownBuf = 0;
+		}
+		if (gFbZero) {
+			fScanoutCopies++;
+		}
+		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+			uint32_t drawnBefore = MiniIOSurfaceFence(s);
+			uint32_t seedBefore = s->shared()->seed;
+
+			if (!fGraphics) {
 				/* the first picture: the kernel's text console must stop drawing over it */
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
 			}
+			if (gGpuRead != 0) {
+				/*
+				 * The core wrote these pixels; this processor's cache may hold the frame before them.
+				 * Asked for with fb_gpu_read=1: it costs 1 to 2 ms of a frame (MiniIOSurfaceToCpu).
+				 */
+				MiniIOSurfaceToCpu(s);
+				fStatToCpu++;
+			}
 			drawLayer(s, src, dst);
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
-				gShownSurface = sid;
+			}
+			/*
+			 * Was the surface being drawn into while it was copied? The seed changes when somebody locks it
+			 * to write (MiniIOSurface.cpp), and the window server does that for every frame it draws: a seed
+			 * taken before the copy and another value after it says the frame that was copied is part of the
+			 * next one -- work of the processor's, which no fence of the GPU's covers (TEST5Q drew without
+			 * the GPU: R6).
+			 */
+			if (s->shared()->seed != seedBefore) {
+				fStatSeedChanged++;
+				if (fStatSeedChanged <= 4) {
+					IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u was locked for drawing while it "
+					    "was copied (seed %u -> %u): the frame is part of the next\n", swapWord(swap, SWAP_ID), layer,
+					    sid, seedBefore, s->shared()->seed);
+				}
+			}
+			/*
+			 * Was the surface given to the GPU again while it was copied? Then this frame is part of the
+			 * next one: the swap came before the GPU had been given all of the frame, and the copy read
+			 * pixels that were being drawn over. Says how a frame with parts of it missing happens --
+			 * with the frame's surface, which is the one that matters (tools/latency.py, R6).
+			 */
+			if (MiniIOSurfaceRedrawn(s, drawnBefore)) {
+				fStatRedrawn++;
+				if (fStatRedrawn <= 4) {
+					IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u was given to the GPU again "
+					    "while it was copied (submission %u came after %u): the frame is part of the next\n",
+					    swapWord(swap, SWAP_ID), layer, sid, MiniIOSurfaceFence(s), drawnBefore);
+				}
+			}
+		}
+	}
+	/* All swap surfaces have now been read: release the SwapEnd queue slot before hardware VBlank wait. */
+	if (!settleRedraw && !early) {
+		swapTaken();
+	}
+	drawBootBanner(fBase, fPanelWidth, fPanelHeight, fRowBytes);
+	if (!zero && fStage != NULL) {
+		uint64_t scaledAt = mach_absolute_time();
+		if (fHwFlip) {
+			uint64_t waitBegan = mach_absolute_time();
+			vayu_mdp_wait_flush();
+			if (!settleRedraw) {
+				uint64_t waited = mach_absolute_time() - waitBegan;
+				if (waited > 1000) {
+					fStatOnBeat++;
+					fStatBeatWait += waited;
+				}
+			}
+		}
+		uint8_t * dest = fHwFlip ? fBuf[drawIdx] : fFront;
+		uint64_t presentAt = mach_absolute_time();
+		memcpy(dest, fStage, (size_t) fPanelHeight * fRowBytes);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		if (!settleRedraw && fSwapsShown % 120 == 0) {
+			IOLog("MiniIOMobileFramebuffer: staged: scale %llu us, scanout copy %llu us\n",
+			    micros(scaledAt - began), micros(mach_absolute_time() - presentAt));
+		}
+		if (fHwFlip && vayu_mdp_flip_async(fBufPhys[drawIdx], fRowBytes)) {
+			fShownBuf = drawIdx;
+		}
+		fBase = dest;
+	} else if (fHwFlip && !zero) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint64_t flipBegan = mach_absolute_time();
+		if (vayu_mdp_flip(fBufPhys[drawIdx], fRowBytes)) {
+			fShownBuf = drawIdx;
+			if (!settleRedraw) {
+				fStatOnBeat++;
+				fStatBeatWait += mach_absolute_time() - flipBegan;
 			}
 		}
 	}
 	drawn = mach_absolute_time();
+	if (settleRedraw) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	os_atomic_store(&gFBLastFrameShown, drawn, relaxed);
+	copyUs = (uint32_t) micros(drawn - began);
+	if (gBudget != 0) {
+		frameBudget(intervalUs, fenceUs, copyUs);
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}
 	fSwapsShown++;
 	if (gTouchLat) {
-		redwood_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
+		hakios_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
 		    micros(drawn));
 	}
 	if (layers != fLayersShown) {
@@ -1575,58 +1919,133 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	/* every five seconds in which something was drawn: how many frames, and what each cost here */
 	fStatFrames++;
 	fStatDrawing += mach_absolute_time() - began;
+	gFBDrawAbs = (gFBDrawAbs * 7 + (mach_absolute_time() - began)) / 8;
 	if (fStatSince == 0) {
 		fStatSince = began;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - fStatSince, &nanos);
-	if (nanos >= 5 * NSEC_PER_SEC) {
+	if (nanos >= (gS5Fps >= 100 && gS5Fps <= 5000 ? (uint64_t)gS5Fps * NSEC_PER_MSEC : 5 * NSEC_PER_SEC)) {
 		uint64_t drawing, waiting, beat;
 		unsigned different;
+		const bool s5 = gS5Fps >= 100 && gS5Fps <= 5000;
+		uint32_t told = (s5 || gFb120 != 0) ? os_atomic_xchg(&gVSyncsTold, 0, relaxed) : 0;
+		uint32_t synthesized = 0, synth_down = 0, screened = 0, screen_down = 0;
+
+		if (s5) {
+			hakios_touch_synthetic(&synthesized, &synth_down);
+			/* S8: the screen's own driver (bsd/dev/vayu_nvt.c), so a real finger's scroll reads
+			 * the same way the self-test's synthetic one did. */
+			hakios_touch_driver(&screened, &screen_down);
+		}
 
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
 		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
-		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
+		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
-		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
-		fStatScans = fStatScansMissed = 0;
-		if (fBeamIntf != 0) {
-			char shares[8 * 24] = "";
-			size_t at = 0;
+		    fStatHeld, fStatLost, fStatSwapsLate);
+		/*
+		 * The frame-rate window (boot-arg s5_fps; one second and on by default since S8): one line
+		 * with the answer, right after the line it is made of. `finger` is 1 while a synthetic
+		 * finger is down, and `synthetic samples` is what the swipe posted in this window: 0 there
+		 * with a finger down means the swipe's writer is not being read (nothing in backboardd's
+		 * input thread), not that the window is idle. `screen samples`/`screen finger` are the same
+		 * two numbers for the screen's own driver: a real finger.
+		 */
+		if (s5) {
+			IOLog("MiniIOMobileFramebuffer: S5FPS: %llu ms: %u frames (%llu a second), %u refreshes told (%u a second), "
+			    "mode %u Hz (fb_hz %u, fb_120 %u, every %u panel frame), %u synthetic touch samples, finger %u, "
+			    "%u screen touch samples, screen finger %u; "
+			    "%u waited for the frame before, %u came a refresh late, %u of %u late waited for neither the GPU's "
+			    "fence nor the copy\n", nanos / NSEC_PER_MSEC, fStatFrames, fStatFrames * NSEC_PER_SEC / nanos, told,
+			    (uint32_t)((uint64_t)told * NSEC_PER_SEC / nanos), refreshHz(), gRefreshHz, gFb120,
+			    gFb120 != 0 ? 1u : (gVsyncDivisor != 0 ? gVsyncDivisor : (gRefreshHz <= 60 ? 2u : gFBDivisor)),
+			    synthesized, synth_down,
+			    screened, screen_down,
+			    fStatHeld, fStatSwapsLate, fBudgetLateNeither, fBudgetFrames);
+		}
+		/*
+		 * The scroll line (boot-arg fbfps; on by default): only in a window in which a finger was
+		 * moving -- the screen's driver's (a real finger) or a program's (the self-test's synthetic
+		 * one) -- so a boot that is idle does not print it. Frames a second beside samples a second
+		 * is the whole chain of a scroll in one line (see gFbfps).
+		 */
+		if (s5 && gFbfps != 0 && (screened > 0 || screen_down != 0 || synthesized > 0 || synth_down != 0)) {
+			uint64_t fenceWait = fStatSwapWait;
 
-			for (unsigned share = 0; share < fThreads && share < 8; share++) {
-				uint64_t took;
+			absolutetime_to_nanoseconds(fenceWait, &fenceWait);
+			IOLog("MiniIOMobileFramebuffer: fbfps: scroll %llu ms: %u frames (%llu a second), %u screen touch samples "
+			    "(%u a second), screen finger %u, %u synthetic touch samples, synthetic finger %u, %u refreshes told "
+			    "(%u a second), mode %u Hz; %llu us a frame in the copy, %llu us waiting for the GPU's fence (%u swaps "
+			    "with one), %u waited for the frame before, %u came a refresh late\n", nanos / NSEC_PER_MSEC,
+			    fStatFrames, fStatFrames * NSEC_PER_SEC / nanos, screened,
+			    (uint32_t) ((uint64_t) screened * NSEC_PER_SEC / nanos), screen_down, synthesized, synth_down, told,
+			    (uint32_t) ((uint64_t) told * NSEC_PER_SEC / nanos), refreshHz(),
+			    fStatFrames != 0 ? drawing / fStatFrames / NSEC_PER_USEC : 0,
+			    fStatSwapFence != 0 ? fenceWait / fStatSwapFence / NSEC_PER_USEC : 0, fStatSwapFence, fStatHeld,
+			    fStatSwapsLate);
+		}
+		/*
+		 * The fences of the frames: how many swaps came with a GPU submission to wait for at all (0: the
+		 * GPU is not in the drawing of what is on the screen, and neither the idle vote nor a fence can
+		 * be the reason a frame came out blank), and how many were copied while the core was given the
+		 * same surface again (the frame was then copied before it was finished: R6).
+		 */
+		{
+			uint64_t swapWait;
 
-				absolutetime_to_nanoseconds(fStatShareTime[share], &took);
-				at += (size_t) snprintf(shares + at, sizeof(shares) - at, " %llu/%u/%u", fStatShares[share] != 0 ? took / fStatShares[share] / NSEC_PER_USEC : 0,
-				    fStatShareTorn[share], fStatShareClose[share]);
-				fStatShareTime[share] = 0;
-				fStatShares[share] = fStatShareTorn[share] = fStatShareClose[share] = 0;
-			}
-			IOLog("MiniIOMobileFramebuffer: shares of the rows, us each/torn/close:%s; %u not drawn again, their surface taken for the next frame\n", shares, fStatSettleReused);
-			fStatSettleReused = 0;
+			absolutetime_to_nanoseconds(fStatSwapWait, &swapWait);
+			IOLog("MiniIOMobileFramebuffer: fences: %u swaps came with a submission of the GPU's (the last was waited for: "
+			    "%llu us of %u, %u of them %u ms or more); %u surfaces were given to the GPU again while they were copied; "
+			    "%u were locked for drawing while they were copied; %u were taken into the processor's view before the copy "
+			    "(fb_gpu_read)\n", fStatSwapFence, swapWait / NSEC_PER_USEC, fStatSwapFence, fStatSwapFenceLate, gSwapFenceMs,
+			    fStatRedrawn, fStatSeedChanged, fStatToCpu);
+			fStatSwapWait = 0;
+		}
+		fStatSwapFence = fStatSwapFenceLate = fStatRedrawn = fStatSeedChanged = fStatToCpu = 0;
+		if (gFb120 != 0) {
+			/*
+			 * Whether the compositor is on this driver's clock at all: refreshes told to user space.
+			 * A window server that takes them asks every panel frame (120 a second); one on its own
+			 * timer never does, and this reads 0.
+			 */
+			IOLog("MiniIOMobileFramebuffer: fb_120: %u refreshes told to user space in %llu ms (%u a second)%s\n",
+			    told, nanos / NSEC_PER_MSEC, (uint32_t) ((uint64_t) told * NSEC_PER_SEC / nanos),
+			    told == 0 ? ": nobody is listening, the compositor is on its own clock" : "");
+		}
+		if (gFbZero) {
+			uint32_t slots = 0, used = 0;
+
+			MiniIOSurfacePoolInfo(&slots, &used);
+			IOLog("MiniIOMobileFramebuffer: fb_zero: %u frames flipped, %u copied, %u flips not taken (so far); pool %u of %u slots "
+			    "in use\n", fScanoutFlips, fScanoutCopies, fScanoutFails, used, slots);
 		}
 		fStatSwapsLate = 0;
 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {
 		}
-		if (different == 8 && fStatFrames > 8) {
+		if (fStatFrames > 8) {
 			uint32_t made, freed, again;
 			uint64_t making, freeing;
 
-			/* (CoreAnimation has made itself a new surface for every frame: see "the frames' surfaces" above) */
+			/*
+			 * How many display surfaces the bottom layer came in: two says double buffering, and then a
+			 * frame the driver (or the GPU) is still holding is one the window server cannot draw into --
+			 * the pipeline's latency, not its throughput, is what the frame rate is then made of.
+			 */
 			MiniIOSurfaceCost(&made, &making, &freed, &freeing, &again);
-			IOLog("MiniIOMobileFramebuffer: the frames came in surfaces %u, %u, %u, %u, %u and on, none twice; in that time "
+			IOLog("MiniIOMobileFramebuffer: the frames came in %u%s different surfaces%s; in that time "
 			    "%u surfaces of all kinds were made, in %llu us each (%u of them of memory kept from one before), and %u "
-			    "freed, in %llu us each\n", fStatSurfaces[0], fStatSurfaces[1], fStatSurfaces[2], fStatSurfaces[3],
-			    fStatSurfaces[4], made, making, again, freed, freeing);
+			    "freed, in %llu us each\n", different, different == 8 ? " (or more)" : "",
+			    different == 8 ? " -- none twice" : "", made, making, again, freed, freeing);
 		}
 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
-		fStatHeld = fStatLost = fStatOnBeat = fStatSettled = 0;
+		fStatHeld = fStatLost = fStatOnBeat = 0;
 		fStatWaiting = fStatBeatWait = 0;
 		reportFrameTimes();
+		reportFrameBudget();
 		if (fDiff) {
 			IOLog("MiniIOMobileFramebuffer: %llu pixels of the panel changed a frame, all within %u,%u to %u,%u\n",
 			    fDiffPixels / fStatFrames, fDiffLeft, fDiffTop, fDiffRight, fDiffBottom);
@@ -1683,6 +2102,102 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	}
 	fTask = owningTask;
 	return true;
+}
+
+/*
+ * What the brightness system (backboardd's CoreBrightness) sets on the framebuffer. IOService's own
+ * setProperties refuses everything, so until now each of these was turned away without a word. On an
+ * iPhone "DisplayBrightnessFactor" (CoreBrightness: ...FactorZero, ...FactorWithFade) goes to 0 when the
+ * display is to be dark and back up when it is lit: with a backlight driver (hakios_display_power) that
+ * switches it. Every key is kept as a property and logged (the first 200 sets; brightness-factor changes
+ * always), so the run shows what the slider sends.
+ */
+static unsigned gFBPropsLogged;
+static int64_t gFBFactor = -1;
+static int gDisplayPowerState = -1;
+
+extern "C" void vayu_cpufreq_wake_boost(void);
+
+static void
+applyDisplayPower(const char * who, const char * reason, bool on)
+{
+	bool (*power)(bool) = hakios_display_power;
+	bool done = power != NULL && power(on);
+
+	os_atomic_store(&hakios_display_is_off, !on, release);
+	gDisplayPowerState = on ? 1 : 0;
+	if (on) {
+		vayu_cpufreq_wake_boost();
+	}
+	IOLog("%s: display %s%s\n", reason, on ? "on" : "off",
+	    power == NULL ? " (no backlight driver)" : done ? "" : " (the backlight said no)");
+	(void)who;
+}
+
+static void
+fbLogProperty(const char * who, const OSSymbol * key, OSObject * value)
+{
+	OSNumber * number = OSDynamicCast(OSNumber, value);
+	OSData * data = OSDynamicCast(OSData, value);
+
+	if (number != NULL) {
+		IOLog("MiniIOMobileFramebuffer: %s sets %s = %llu (%#llx)\n", who, key->getCStringNoCopy(),
+		    number->unsigned64BitValue(), number->unsigned64BitValue());
+	} else if (value == kOSBooleanTrue || value == kOSBooleanFalse) {
+		IOLog("MiniIOMobileFramebuffer: %s sets %s = %s\n", who, key->getCStringNoCopy(), value == kOSBooleanTrue ? "true" : "false");
+	} else if (data != NULL) {
+		IOLog("MiniIOMobileFramebuffer: %s sets %s = data of %u bytes\n", who, key->getCStringNoCopy(), data->getLength());
+	} else {
+		IOLog("MiniIOMobileFramebuffer: %s sets %s = a %s\n", who, key->getCStringNoCopy(),
+		    value != NULL ? value->getMetaClass()->getClassName() : "NULL");
+	}
+}
+
+IOReturn
+IOMobileFramebuffer::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator * keys;
+	OSObject * next;
+	char who[32] = "?";
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	if (keys == NULL) {
+		return kIOReturnNoMemory;
+	}
+	proc_selfname(who, sizeof(who));
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
+		OSObject * value = key != NULL ? dict->getObject(key) : NULL;
+		OSNumber * number = OSDynamicCast(OSNumber, value);
+		bool factor = key != NULL && key->isEqualTo("DisplayBrightnessFactor");
+
+		if (key == NULL || value == NULL) {
+			continue;
+		}
+		if (factor && number != NULL) {
+			int64_t now = (int64_t)number->unsigned64BitValue();
+
+			if ((now == 0) != (gFBFactor == 0) || gFBFactor < 0) {
+				bool on = now != 0;
+				char reason[96];
+
+				snprintf(reason, sizeof(reason), "MiniIOMobileFramebuffer: %s: DisplayBrightnessFactor %lld -> %lld",
+				    who, gFBFactor, now);
+				applyDisplayPower(who, reason, on);
+			}
+			gFBFactor = now;
+		} else if (gFBPropsLogged < 200) {
+			gFBPropsLogged++;
+			fbLogProperty(who, key, value);
+		}
+		setProperty(key, value);
+	}
+	keys->release();
+	return kIOReturnSuccess;
 }
 
 bool
@@ -1766,13 +2281,67 @@ IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
 
+	if (os_atomic_load(&hakios_display_is_off, relaxed)) {
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / 4, &period);
+		fVSyncTime = now + period;
+		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+		return;
+	}
+
 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+	uint64_t (*panel_next)(uint64_t) = os_atomic_load(&hakios_vsync_next, acquire);
+	uint64_t (*panel_frame)(void) = os_atomic_load(&hakios_vsync_frame, acquire);
+
+	if (panel_next != NULL && panel_frame != NULL && (period = panel_frame()) != 0) {
+		/* the next frame start the panel itself will make; a quarter frame at least after the last one told */
+		uint64_t next = panel_next(now);
+		uint32_t div = gFb120 != 0 ? 1 : (gVsyncDivisor != 0 ? gVsyncDivisor : (gRefreshHz <= 60 ? 2 : 0));
+
+		if (gFb120 != 0 && gFb120Idle != 0) {
+			uint64_t limit, idle = hakios_touch_idle_abs();
+			bool slow;
+
+			nanoseconds_to_absolutetime((uint64_t)(gFb120IdleMs > 60000 ? 60000 : gFb120IdleMs) * NSEC_PER_MSEC, &limit);
+			slow = idle > limit;
+			if (slow != gFb120Slow) {
+				gFb120Slow = slow;
+				if (gFb120Changes++ < 40) {
+					IOLog("MiniIOMobileFramebuffer: fb_120_idle: %s (%u changes)\n", slow ?
+					    "nothing touched for a while: refreshes every 2nd panel frame (60 a second)" :
+					    "touched: refreshes every panel frame (120 a second)", gFb120Changes);
+				}
+			}
+			div = slow ? 2 : 1;
+		}
+
+		if (div == 0) {
+			if (gFBDivisor == 1 && gFBDrawAbs * 10 > period * 6) {
+				gFBDivisor = 2;
+				IOLog("MiniIOMobileFramebuffer: the copy takes over 60%% of a panel frame: refreshes every 2nd frame\n");
+			} else if (gFBDivisor == 2 && gFBDrawAbs * 100 < period * 45) {
+				gFBDivisor = 1;
+				IOLog("MiniIOMobileFramebuffer: the copy takes under 45%% of a panel frame: refreshes every frame\n");
+			}
+			div = gFBDivisor;
+		}
+		div = div < 1 ? 1 : div > 4 ? 4 : div;
+		if (next != 0) {
+			while (next < fVSyncTime + period * div - period / 4) {
+				next += period;
+			}
+			fVSyncTime = next;
+			thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0,
+			    THREAD_CALL_DELAY_SYS_CRITICAL);
+			return;
+		}
+	}
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
 	}
-	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+	thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0,
+	    THREAD_CALL_DELAY_SYS_CRITICAL);
 }
 
 /*
@@ -1785,6 +2354,7 @@ IOMobileFramebufferUserClient::vsync(void)
 	OSAsyncReference64 ref;
 	io_user_reference_t args[6];
 	uint64_t now;
+	bool send = false;
 
 	IOLockLock(fLock);
 	now = fVSyncTime;
@@ -1792,6 +2362,7 @@ IOMobileFramebufferUserClient::vsync(void)
 		fVSyncRunning = false;
 	} else {
 		fVSyncCount++;
+		os_atomic_inc(&gVSyncsTold, relaxed);
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;
 		args[1] = now >> 32;
@@ -1799,20 +2370,13 @@ IOMobileFramebufferUserClient::vsync(void)
 		args[3] = now >> 32;
 		args[4] = (uint32_t) fVSyncCount;
 		args[5] = fVSyncCount >> 32;
+		send = true;
 		armVSync();
-		/*
-		 * sent with the lock held: registerNotificationPort() swaps the port under this lock and
-		 * only then lets go of the old one, so the port in `ref` cannot be released while it is sent to
-		 * (the send does not wait: a full queue drops the message)
-		 */
-		IOReturn sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
-		if (gTouchLat) {
-			/* "tl: y COUNT due US at US SENT": the refresh told to the window server, when it was due, when it went, and
-			 * whether it went (0) or was dropped on a full queue -- for the window server's idle gaps (tools/frames.py) */
-			redwood_tl("tl: y %llu due %llu at %llu %#x\n", fVSyncCount, micros(now), micros(mach_absolute_time()), sent);
-		}
 	}
 	IOLockUnlock(fLock);
+	if (send) {
+		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+	}
 }
 
 IOReturn
@@ -1889,38 +2453,26 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:                         /* asynchronous: do not stall CoreAnimation */
 		if (gTouchLat) {
-			redwood_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
 		return kIOReturnSuccess;
+
+	case kFBMethodRequestPowerChange: {        /* in[0]: 0 = display off (backboardd's screen-off), else on */
+		bool on = args->scalarInputCount < 1 || in[0] != 0;
+		char reason[96];
+
+		snprintf(reason, sizeof(reason), "MiniIOMobileFramebuffer: power change asked (scalars %u in [0x%llx 0x%llx])",
+		    args->scalarInputCount, args->scalarInputCount > 0 ? in[0] : 0, args->scalarInputCount > 1 ? in[1] : 0);
+		applyDisplayPower(NULL, reason, on);
+		return kIOReturnSuccess;
+	}
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodChangeFrameInfo:
-		return kIOReturnSuccess;
-	case kFBMethodRequestPowerChange:
-		if (args->scalarInputCount < 1) {
-			return kIOReturnBadArgument;
-		}
-		/* During boot Backboardd briefly sends an OFF request while it replaces ABL's
-		 * Apple-logo overlay. There is no subsequent swap after SpringBoard announces
-		 * finishedStartup, so honoring that early request leaves the display frozen on
-		 * the boot frame. */
-		if (in[0] == 0 && fOwner->fSwapsShown < 4) {
-			IOLog("MiniIOMobileFramebuffer: ignoring early boot display off (%u frames shown)\n",
-			    fOwner->fSwapsShown);
-			return kIOReturnSuccess;
-		}
-		fOwner->fDisplayOn = in[0] != 0;
-		/* ABL leaves its boot logo in the same framebuffer. Clear it on both edges:
-		 * after the overlay is dismissed iOS can send the first swap while the display is
-		 * transitioning back on, leaving the Apple logo frozen. */
-		if (fOwner->fBase != NULL) {
-			bzero(fOwner->fBase, (size_t) fOwner->fPanelHeight * fOwner->fRowBytes);
-		}
-		IOLog("MiniIOMobileFramebuffer: display power %s\n", fOwner->fDisplayOn ? "on" : "off");
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
@@ -2030,140 +2582,41 @@ publishDisplayNode(void)
 }
 
 /*
- * The graphics accelerator. There is none, but CoreAnimation waits half a minute for a
- * service of this class to appear before it looks for a GPU at all (once per process). An
- * accelerator without the properties that name its Metal and OpenGL ES drivers is passed
- * over by both, which leaves CoreAnimation with its software renderer, as before.
+ * The graphics accelerator. CoreAnimation waits half a minute for a service of this class to
+ * appear before it looks for a GPU at all (once per process). An accelerator without the
+ * properties that name its Metal and OpenGL ES drivers is passed over by both; the window
+ * server then draws through our OpenGL ES (userland/src/eagl.c, gpu=1) or in software.
  *
- * With boot-arg metal=1 a user process may put those two properties here, which is the whole
- * of what keeps Metal from finding our driver; see setProperties below, and docs/metal.md 10.31
- * (10.14 for the measurement that made it a boot-arg).
+ * Boot-arg metal=N (docs/metal-roadmap.md, task 8; upstream hakios-xnu-kernel does the same): the
+ * accelerator names Metal's plug-in. Metal.framework's MTLRegisterDevices reads these two
+ * properties, opens /System/Library/Extensions/HakiosMetal.bundle (init binds it there from the
+ * boot image) and sends -initWithAcceleratorPort: this service to the class. Which processes are
+ * then given a device is the plug-in's choice, by the same N (hakios-metal/plugin/HakiosMetal.m,
+ * shownToThisProcess: 1 metal_test only, 2 all but backboardd, 3 all). Never by default: the
+ * window server tries Metal first, and until the device draws, GL is the working screen.
  */
-
-/* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
-#define kAcceleratorPluginNameKey      "MetalPluginName"
-#define kAcceleratorPluginClassNameKey "MetalPluginClassName"
-
-static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
-
 class IOAcceleratorES : public IOService
 {
 	OSDeclareDefaultStructors(IOAcceleratorES);
-
-public:
-	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
-
-/*
- * Switch Metal's own device discovery on, from user space: IORegistryEntrySetCFProperties() with
- * MetalPluginName and MetalPluginClassName. Metal reads the first (getMetalPluginClassForService,
- * 0x181a39ba4), builds "/System/Library/Extensions/" + it + ".bundle", opens that with NSBundle
- * and takes the class the second names; with the first missing it returns nil before it even
- * reads the second, and that single `cbz` is where the chain breaks on this port today.
- *
- * This method is the only thing that was in the way. IORegistryEntry::setProperties is
- * "return kIOReturnUnsupported" (IORegistryEntry.cpp) and IOService does not override it; the
- * MAC check in front of the call has no policy to ask, because this kernel registers no iokit
- * hook (bsd/kern/kern_minimac.c); and this service carries no property whitelist.
- *
- * Why it is gated on a boot-arg, which is a measured risk and not caution in general
- * (docs/metal.md 10.14): the conditions Metal puts on a device object are asserts, not soft
- * refusals (10.2-10.3). A process that asks Metal and is handed a half-made device does not
- * degrade to another renderer -- it aborts ("Assertion failed: ([self
- * conformsToProtocol:@protocol(MTLDeviceSPI)])", "failed assertion _limits.maxColorAttachments
- * > 0"), and an aborting daemon is restarted by launchd, which is a loop. Published instead at
- * registerService() time, the properties would exist before launchd, backboardd and SpringBoard
- * are born, so each of the three would take the Metal road on its first call, with nobody left
- * to read the log. Behind a boot-arg, a machine that has them is a machine booted on purpose to
- * have them, and the first such boot is meant to be RC=rc.ios, where launchd is never born.
- *
- * An empty string removes a property rather than setting it. That is the way out of the loop
- * above without a reboot: the properties live only in the registry, so processes started after
- * they are gone go back to the software road.
- *
- * Everything else is refused, and refused whole, before anything is set: every process on the
- * machine can reach this method and the only thing it exists for is this one switch.
- */
-IOReturn
-IOAcceleratorES::setProperties(OSObject * properties)
-{
-	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
-	OSCollectionIterator * keys;
-	OSObject * next;
-	char who[32] = "?";
-
-	if (!gAcceleratorTakesProperties) {
-		static unsigned said;
-
-		if (said++ < 4) {
-			proc_selfname(who, sizeof(who));
-			IOLog("IOAcceleratorES: %s asks to set properties on it; boot-arg metal=1 was not given\n", who);
-		}
-		return kIOReturnUnsupported;
-	}
-	if (dict == NULL || dict->getCount() == 0) {
-		return kIOReturnBadArgument;
-	}
-	keys = OSCollectionIterator::withCollection(dict);
-	if (keys == NULL) {
-		return kIOReturnNoMemory;
-	}
-	proc_selfname(who, sizeof(who));
-	while ((next = keys->getNextObject()) != NULL) {
-		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
-
-		if (key == NULL || (!key->isEqualTo(kAcceleratorPluginNameKey) &&
-		    !key->isEqualTo(kAcceleratorPluginClassNameKey))) {
-			IOLog("IOAcceleratorES: refusing what %s sent: only " kAcceleratorPluginNameKey " and "
-			    kAcceleratorPluginClassNameKey " are taken here\n", who);
-			keys->release();
-			return kIOReturnUnsupported;
-		}
-		if (OSDynamicCast(OSString, dict->getObject(key)) == NULL) {
-			IOLog("IOAcceleratorES: refusing \"%s\" from %s: Metal reads it as a CFString\n",
-			    key->getCStringNoCopy(), who);
-			keys->release();
-			return kIOReturnBadArgument;
-		}
-	}
-	keys->reset();
-	while ((next = keys->getNextObject()) != NULL) {
-		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
-		OSString * value = OSDynamicCast(OSString, dict->getObject(key));
-
-		if (value->getLength() == 0) {
-			removeProperty(key);
-			IOLog("IOAcceleratorES: %s removed by %s\n", key->getCStringNoCopy(), who);
-		} else if (setProperty(key, value)) {
-			IOLog("IOAcceleratorES: %s = %s, set by %s\n", key->getCStringNoCopy(),
-			    value->getCStringNoCopy(), who);
-		} else {
-			IOLog("IOAcceleratorES: %s could not be set\n", key->getCStringNoCopy());
-			keys->release();
-			return kIOReturnNoMemory;
-		}
-	}
-	keys->release();
-	return kIOReturnSuccess;
-}
 
 static void
 publishAccelerator(IOService * provider)
 {
 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
-	uint32_t metal = 0;
 
-	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+		uint32_t metal = 0;
+
 		accelerator->setName("sgx");
-		accelerator->registerService();
-		/* the first line to look for in the log of such a boot: the gate is open, nothing is set yet */
-		if (gAcceleratorTakesProperties) {
-			IOLog("IOAcceleratorES: metal=%u: this service takes " kAcceleratorPluginNameKey
-			    " and " kAcceleratorPluginClassNameKey " from user space\n", metal);
+		if (PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0) {
+			accelerator->setProperty("MetalPluginName", "RedwoodMetal");
+			accelerator->setProperty("MetalPluginClassName", "RedwoodMetalDevice");
+			IOLog("MiniIOMobileFramebuffer: metal=%u: the accelerator names RedwoodMetal as its Metal plug-in\n", metal);
 		}
+		accelerator->registerService();
 	}
 	OSSafeReleaseNULL(accelerator);
 }
@@ -2187,6 +2640,215 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	}
 }
 
+/* ---- AppleARMBacklight: what iOS's brightness system drives ------------------------------------------ */
+
+/*
+ * backboardd's BrightnessSystem (CoreBrightness) finds the built-in display's backlight by matching an
+ * IOService of the class AppleARMBacklight (strings of the iOS 16.5 dyld cache, 20F66: CBDisplayContaineriOS
+ * "AppleARMBacklight" next to "IOHIDDevice"; PLDisplayAgent IOServiceMatched "AppleARMBacklight",
+ * "IODisplayParameters", "backlight-control"). With none, it had no display to set: the mgr8 run logged
+ * "Set BrightnessSystem property:DisplayBrightnessFactor to:0" on the lock button and nothing reached the
+ * kernel. This service gives it one: the parameters an iPhone's has (brightness 0..65536, rawBrightness
+ * 0..4095, BrightnessMilliNits), every property set on it logged (the first 300) and kept, and what can be
+ * read as a level goes to the panel (hakios_display_brightness), 0 (or DisplayBrightnessFactor 0) turning
+ * the backlight off and anything else on (hakios_display_power). HYPOTHESIS until the log shows which
+ * keys CoreBrightness really sends.
+ */
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+public:
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+	void publishParameters(uint32_t brightness);
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+static unsigned gBacklightLogged;
+static int gBacklightOn = -1;
+
+static OSDictionary *
+backlightParameter(uint32_t min, uint32_t max, uint32_t value)
+{
+	OSDictionary * d = OSDictionary::withCapacity(3);
+	OSNumber * n;
+
+	if (d == NULL) {
+		return NULL;
+	}
+	if ((n = OSNumber::withNumber(min, 32)) != NULL) {
+		d->setObject("min", n);
+		n->release();
+	}
+	if ((n = OSNumber::withNumber(max, 32)) != NULL) {
+		d->setObject("max", n);
+		n->release();
+	}
+	if ((n = OSNumber::withNumber(value, 32)) != NULL) {
+		d->setObject("value", n);
+		n->release();
+	}
+	return d;
+}
+
+void
+AppleARMBacklight::publishParameters(uint32_t brightness)
+{
+	OSDictionary * params = OSDictionary::withCapacity(3), * d;
+
+	if (params == NULL) {
+		return;
+	}
+	if ((d = backlightParameter(0, 65536, brightness)) != NULL) {
+		params->setObject("brightness", d);
+		d->release();
+	}
+	if ((d = backlightParameter(0, 4095, (uint32_t)((uint64_t)brightness * 4095 / 65536))) != NULL) {
+		params->setObject("rawBrightness", d);
+		d->release();
+	}
+	if ((d = backlightParameter(0, 500000, (uint32_t)((uint64_t)brightness * 500000 / 65536))) != NULL) {
+		params->setObject("BrightnessMilliNits", d);
+		d->release();
+	}
+	setProperty("IODisplayParameters", params);
+	params->release();
+}
+
+/* a number, or a parameter dictionary's "value"; false if neither */
+static bool
+backlightNumber(OSObject * o, uint64_t * value, uint64_t * max)
+{
+	OSNumber * n = OSDynamicCast(OSNumber, o);
+	OSDictionary * d = OSDynamicCast(OSDictionary, o);
+
+	if (d != NULL) {
+		OSNumber * m = OSDynamicCast(OSNumber, d->getObject("max"));
+
+		n = OSDynamicCast(OSNumber, d->getObject("value"));
+		if (m != NULL && max != NULL) {
+			*max = m->unsigned64BitValue();
+		}
+	}
+	if (n == NULL) {
+		return false;
+	}
+	*value = n->unsigned64BitValue();
+	return true;
+}
+
+static void
+backlightApply(const char * who, const char * key, uint64_t value, uint64_t max)
+{
+	bool (*level)(uint32_t) = hakios_display_brightness;
+	uint32_t permille = max != 0 ? (uint32_t)(value * 1000 / max) : 0;
+	bool on = value != 0;
+
+	if (on != (gDisplayPowerState == 1)) {
+		char reason[96];
+
+		snprintf(reason, sizeof(reason), "AppleARMBacklight: %s: %s %llu", who, key, value);
+		applyDisplayPower(who, reason, on);
+		gBacklightOn = on;
+	}
+	if (on && max != 0 && level != NULL) {
+		level(permille < 1 ? 1 : permille > 1000 ? 1000 : permille);
+	}
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator * keys;
+	OSObject * next;
+	char who[32] = "?";
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	if (keys == NULL) {
+		return kIOReturnNoMemory;
+	}
+	proc_selfname(who, sizeof(who));
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
+		OSObject * value = key != NULL ? dict->getObject(key) : NULL;
+		uint64_t v = 0, max = 0;
+
+		if (key == NULL || value == NULL) {
+			continue;
+		}
+		if (gBacklightLogged < 300) {
+			gBacklightLogged++;
+			fbLogProperty(who, key, value);
+			if (OSDictionary * inner = OSDynamicCast(OSDictionary, value)) {
+				OSCollectionIterator * ik = OSCollectionIterator::withCollection(inner);
+				OSObject * in;
+
+				while (ik != NULL && (in = ik->getNextObject()) != NULL) {
+					const OSSymbol * k2 = OSDynamicCast(OSSymbol, in);
+
+					if (k2 != NULL) {
+						IOLog("AppleARMBacklight:   %s.", key->getCStringNoCopy());
+						fbLogProperty("", k2, inner->getObject(k2));
+					}
+				}
+				OSSafeReleaseNULL(ik);
+			}
+		}
+		if (key->isEqualTo("DisplayBrightnessFactor") || key->isEqualTo("DisplayBrightnessFactorWithFade")) {
+			if (backlightNumber(value, &v, NULL)) {
+				backlightApply(who, key->getCStringNoCopy(), v, 0);
+			}
+		} else if (key->isEqualTo("brightness") && backlightNumber(value, &v, &max)) {
+			backlightApply(who, "brightness", v, max ? max : 65536);
+		} else if (key->isEqualTo("rawBrightness") && backlightNumber(value, &v, &max)) {
+			backlightApply(who, "rawBrightness", v, max ? max : 4095);
+		} else if (key->isEqualTo("BrightnessMilliNits") && backlightNumber(value, &v, &max)) {
+			backlightApply(who, "BrightnessMilliNits", v, max ? max : 500000);
+		} else if (key->isEqualTo("IODisplayParameters")) {
+			OSDictionary * p2 = OSDynamicCast(OSDictionary, value);
+
+			if (p2 != NULL && backlightNumber(p2->getObject("brightness"), &v, &max)) {
+				backlightApply(who, "IODisplayParameters.brightness", v, max ? max : 65536);
+			} else if (p2 != NULL && backlightNumber(p2->getObject("rawBrightness"), &v, &max)) {
+				backlightApply(who, "IODisplayParameters.rawBrightness", v, max ? max : 4095);
+			} else if (p2 != NULL && backlightNumber(p2->getObject("BrightnessMilliNits"), &v, &max)) {
+				backlightApply(who, "IODisplayParameters.BrightnessMilliNits", v, max ? max : 500000);
+			}
+			continue;               /* (our published parameters stay as they are) */
+		}
+		setProperty(key, value);
+	}
+	keys->release();
+	return kIOReturnSuccess;
+}
+
+static TUNABLE(uint32_t, gPublishBacklight, "fb_backlight", 1);      /* fb_backlight=0: no AppleARMBacklight */
+
+static void
+publishBacklight(IOService * provider)
+{
+	AppleARMBacklight * bl;
+
+	if (!gPublishBacklight) {
+		return;
+	}
+	bl = OSTypeAlloc(AppleARMBacklight);
+
+	if (bl != NULL && bl->init() && bl->attach(provider)) {
+		bl->setName("backlight");
+		bl->setProperty("backlight-control", kOSBooleanTrue);
+		bl->publishParameters(32768);
+		bl->registerService();
+		IOLog("AppleARMBacklight: published for the brightness system (%s)\n",
+		    hakios_display_power != NULL ? "a backlight driver is there" : "no backlight driver yet");
+	}
+	OSSafeReleaseNULL(bl);
+}
+
 void
 MiniIOMobileFramebufferStart(IOService * provider)
 {
@@ -2199,6 +2861,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);
+		publishBacklight(provider);
 	} else {
 		fb->detach(provider);
 	}

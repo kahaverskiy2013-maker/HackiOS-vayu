@@ -1,42 +1,30 @@
-HackiOS на POCO X3 Pro (vayu)
-=============================
+HackiOS v1.0 на POCO X3 Pro (vayu) — by kugg_tech
+================================================
 
 Что это
 -------
-Телефон загружает ядро XNU и пользовательское окружение iOS 16.5. В boot-образе лежат
-UEFI, загрузчик xnuloader и ядро; большой образ системы (system.apfs, ~2,4 ГБ) хранится
-в свободном хвосте раздела super (динамические разделы Android кончаются ниже), и загрузчик
-при каждом старте сам копирует его в RAM.
+Телефон загружает ядро XNU (iOS 16.5, 8796.121.2) и пользовательское окружение iOS 16.5.
+В boot-образе лежат UEFI, загрузчик xnuloader, ядро и root.apfs; образ системы
+(system.apfs, ~2.5 ГБ) записывается в свободный хвост раздела super (после 5 GiB),
+откуда загрузчик при каждом старте копирует его в RAM.
 
-Android не стирается: userdata, cust и система остаются на месте. Заменяется только
-раздел boot. Чтобы вернуться в Android, прошейте HackiOS-vayu-Restore-Android.zip.
+ВАЖНО: при первом запуске HackiOS форматирует раздел userdata Android в Apple HFS+
+(var_userdata=1 var_hfs=1). Все пользовательские файлы, фото и приложения Android
+будут удалены! Сделайте бэкап перед установкой. При возврате в Android через
+HackiOS-vayu-Restore-Android.zip потребуется сделать Format Data в TWRP.
 
-Что положить на телефон
------------------------
-  HackiOS-vayu-Installer.zip
-  system.apfs
-
-Установка
----------
-1. TWRP -> Install -> выбрать HackiOS-vayu-Installer.zip -> свайп.
-   Скрипт прошьёт boot и, если найдёт system.apfs, запишет его в свободный хвост super.
+Установка (единый ZIP)
+----------------------
+1. TWRP -> Install -> выбрать HackiOS-vayu-1.0-kugg_tech.zip -> свайп.
+   Скрипт проверит устройство (vayu), прошьёт boot и запишет system.apfs в хвост super.
 2. Reboot. Появится меню xnuloader: через 15 секунд iOS запустится сам, либо нажмите
    Power. Громкость +/- переключает пункты.
 
-Если system.apfs не лежал на телефоне, скопируйте его и выполните в TWRP -> Terminal:
-   sh /sdcard/HackiOS/write-sysimg.sh /sdcard/system.apfs
+Если половина тачскрина работает наоборот
+----------------------------------------
+Откройте на рабочем столе приложение «Тач Vayu» (или установите VayuTouch.ipa через
+TrollStore), проверьте касание в верхнем поле и выберите подходящий режим (1..13).
 
 Возврат в Android
 -----------------
-TWRP -> Install -> HackiOS-vayu-Restore-Android.zip -> свайп. Reboot.
-
-Обновление
-----------
-- новый system.apfs: снова выполнить write-sysimg.sh (boot перепрошивать не нужно);
-- новое ядро или root.apfs: снова прошить HackiOS-vayu-Installer.zip.
-
-Проверка (если подключён компьютер)
------------------------------------
-   fastboot getvar product        # должно быть xnuloader
-   fastboot oem sysimg           # размер образа и его блок в super
-   fastboot get_staged log.txt   # лог загрузчика
+TWRP -> Install -> HackiOS-vayu-Restore-Android.zip -> свайп -> Wipe -> Format Data -> Reboot.

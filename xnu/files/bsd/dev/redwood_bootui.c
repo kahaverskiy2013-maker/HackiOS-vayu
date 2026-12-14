@@ -45,7 +45,9 @@ static int ui_ready, ui_painted, ui_bar_gone;
 static uint32_t ui_last_permille = 0xffffffffu;
 static uint32_t ui_last_log_hash;
 static char ui_stage[64];
-static char ui_log[8192];
+/* SpringBoard's unlock/fallback diagnostics can be tens of kilobytes behind
+ * the tail once launchd and the system services start logging. */
+static char ui_log[65536];
 static thread_call_t ui_call;
 
 static inline volatile uint32_t *
@@ -197,7 +199,15 @@ ui_progress(const char *s, const char **stage)
 		{ "BSD root",              560,  "Mounting the root filesystem" },
 		{ "launchd",               760,  "Starting launchd" },
 		{ "WindowServer",          900,  "Starting the window server" },
-		{ "SpringBoard",           1000, "Desktop" },
+		/* The kernel log records the actual SpringBoard exec before the userland
+		 * unlock marker is available.  Use it to remove the boot overlay at the
+		 * first real desktop process; otherwise the stale launchd panel remains
+		 * on screen and the display is powered down after three frames. */
+		{ "SpringBoard.app/SpringBoard", 1000, "Desktop" },
+		/* This line is written by our SpringBoard injection into the kernel log. The
+		 * backboardd systemShellDidFinishLaunching os_log is not always present in the
+		 * kernel's short log window, so using it can leave the overlay up forever. */
+		{ "redwood: unlock:",       1000, "Desktop" },
 	};
 	uint32_t best = 40;
 
@@ -332,6 +342,16 @@ ui_watch(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (ui_ready || ui_init()) {
 		loader_log_window(ui_log, sizeof(ui_log));
 		permille = ui_progress(ui_log, &stage);
+		if (permille >= 1000) {
+			/* Restore both areas we painted and stop polling.  Merely hiding the bar
+			 * leaves the saved Apple-logo panel over SpringBoard forever. */
+			printf("vayu-bootui: SpringBoard launched; restoring boot overlay\n");
+			ui_restore(ui_panel_x, ui_panel_y, ui_panel_w, ui_panel_h, ui_snap);
+			ui_restore(0, ui_bar_y, ui_w, UI_BAR_H, ui_snap + (uint64_t)ui_panel_w * ui_panel_h);
+			__asm__ volatile("dsb sy" ::: "memory");
+			ui_painted = 0;
+			return;
+		}
 		hash = ui_hash(ui_log);
 		if (permille >= 1000 && !ui_bar_gone) {
 			ui_bar_gone = 1;

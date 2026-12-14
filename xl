@@ -45,8 +45,8 @@
 # this change leaves none -- and `run` says so rather than assuming.
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 # the kernel and the loader built here, or else the ones that come with the repository
-K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
-[ -f $K ] || K=prebuilt/mach.development.bcm2837
+K=${XL_KERNEL:-xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837}
+[ -f "$K" ] || K=prebuilt/mach.development.bcm2837
 L=xnuloader/loader.efi
 [ -f $L ] || L=prebuilt/loader.efi
 mkdir -p logs
@@ -100,7 +100,7 @@ enter() {
 		enter; return ;;
 	esac
 	xnuloader/mkpayload.py -o usb-payload.bin loader.efi=$L --usb >/dev/null &&
-		./mkxnuimg.py -p usb-payload.bin -o xnu-usb.img >/dev/null || { echo "xl: image build failed"; return 1; }
+		UEFI_TARGET=vayu FD_BASE=0x9FC00000 FD_SIZE=0x300000 UEFI_FD=out/vayu-working-uefi.fd DTB=out/vayu-working.dtb ./mkxnuimg.py -p usb-payload.bin -o xnu-usb.img >/dev/null || { echo "xl: image build failed"; return 1; }
 	# Right after the phone enters fastboot the first "boot" is sometimes not taken: try twice.
 	local try
 	for try in 1 2; do
@@ -157,8 +157,18 @@ run() { # run <oem command> <label>
 		case " $args " in
 		*" wifi="*|*" wifi_step="*) [ -s fw-wifi/mac ] && args="$args wifi_mac=$(tr -d ' \n\r' < fw-wifi/mac)" ;;
 		esac
-		xnuloader/mkpayload.py -o run-payload.bin kernel=$K ${rd:+ramdisk=$rd} --cmdline "loader_return_after=${XL_SECS:-8} epoch=$(date +%s) sb_delay=${XL_SB_DELAY:-8} $args" >/dev/null || return 1
-		FB_TIMEOUT=30 fb stage run-payload.bin | grep -q OKAY || { echo "xl: upload failed"; return 1; }
+		local cmdline="loader_return_after=${XL_SECS:-8} epoch=$(date +%s) sb_delay=${XL_SB_DELAY:-8} $args"
+		# The vayu loader has a 608-byte boot line and prepends root/shared-memory arguments.
+		# Reserve 147 bytes for those fields rather than silently losing driver parameters.
+		if [ "$(LC_ALL=C printf '%s' "$cmdline" | wc -c)" -gt 460 ]; then
+			echo "xl: boot arguments exceed the safe vayu limit (460 bytes); shorten XL_CMDLINE" >&2
+			return 1
+		fi
+		xnuloader/mkpayload.py -o run-payload.bin kernel=$K ${rd:+ramdisk=$rd} --cmdline "$cmdline" >/dev/null || return 1
+		local upload
+		upload=$(FB_TIMEOUT=30 fb stage run-payload.bin)
+		printf '%s\n' "$upload"
+		grep -q OKAY <<< "$upload" || { echo "xl: upload failed"; return 1; }
 	fi
 	# Without bootcpu=N the loader jumps into the kernel on its own core and is gone for the whole
 	# run: nothing answers USB then, and the host's transfers only time out until it returns. That
@@ -317,7 +327,7 @@ sound) sound "$2" ;;
 ramdisk) ramdisk "$2" ;;
 run) run "oem run $2" "run${2:+-cp$2}" ;;
 selftest) run "oem selftest" selftest ;;
-log) enter && fb oem log >/dev/null && fetch_log logs/loader.log && cat logs/loader.log ;;
+log) need_loader && fb oem log >/dev/null && fetch_log logs/loader.log && cat logs/loader.log ;;
 stop) not_anothers_run stop && fb oem stop | grep -q OKAY && echo "xl: asked the kernel to come back" ;;
 memmap) enter && fb oem memmap >/dev/null && fb oem log >/dev/null && fetch_log logs/loader.log && sed -n '/^memory map/,$p' logs/loader.log ;;
 hang) enter && fb oem hang; echo "xl: waiting for the watchdog..."; t0=$(date +%s); wait_for android 150 && echo "xl: back in Android after $(( $(date +%s) - t0 )) s" || echo "xl: not back (state: $(state))" ;;

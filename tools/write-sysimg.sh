@@ -36,36 +36,81 @@ case "$UEVENT" in
 *PARTNAME=super*) ;;
 *) fail "refusing to write: $DEV is not super ($UEVENT)" ;;
 esac
+PRODUCT=$(getprop ro.product.device 2>/dev/null || true)
+[ "$PRODUCT" = vayu ] || fail "refusing to write: expected vayu, got '$PRODUCT'"
 
-# a sanity check that this really is the dynamic-partition super: its geometry and metadata
-[ "$(dd if="$DEV" bs=1 skip=4096 count=4 2>/dev/null)" = "gDla" ] ||
-	fail "$DEV does not begin with liblp geometry; refusing"
-[ "$(dd if="$DEV" bs=1 skip=12288 count=4 2>/dev/null)" = "0PLA" ] ||
-	fail "$DEV has no liblp metadata; refusing"
+# vayu's super metadata is not exposed as liblp in this boot environment. Restrict writes to
+# the known vayu super geometry and require either an existing APFS slot or an all-zero span.
+START=$(cat "/sys/class/block/$(basename "$DEV")/start" 2>/dev/null || true)
+DSZ=$(cat "/sys/class/block/$(basename "$DEV")/size" 2>/dev/null || true) # 512-byte sectors
+[ "$START" = 393216 ] || fail "unexpected vayu super start: $START sectors"
+[ "$DSZ" = 17825792 ] || fail "unexpected vayu super size: $DSZ sectors"
 
 [ -f "$SRC" ] || fail "no such file: $SRC"
 SIZE=$(wc -c < "$SRC")
-[ $((SIZE % BS)) -eq 0 ] || fail "$SRC is not a whole number of $BS-byte blocks"
-BLOCKS=$(awk -v s="$SIZE" -v b="$BS" 'BEGIN { printf "%d", s / b }')
+awk -v s="$SIZE" -v b="$BS" 'BEGIN { exit !(s > 0 && s % b == 0) }' ||
+	fail "$SRC is not a whole number of $BS-byte blocks"
+BLOCKS=$(awk -v s="$SIZE" -v b="$BS" 'BEGIN { printf "%.0f", s / b }')
 [ -n "$BLOCKS" ] && [ "$BLOCKS" -gt 0 ] || fail "cannot measure $SRC"
-[ "$(dd if="$SRC" bs=1 skip=32 count=4 2>/dev/null)" = "NXSB" ] || fail "$SRC is not an APFS image"
 
-DSZ=$(cat "/sys/class/block/$(basename "$DEV")/size")       # in 512-byte sectors
-awk -v b="$BLOCK" -v n="$BLOCKS" -v d="$DSZ" 'BEGIN { exit !((b + n) * 8 <= d) }' ||
-	fail "the image does not fit in super"
+T=$(mktemp -d 2>/dev/null || echo "/data/local/tmp/sysimg.$$")
+mkdir -p "$T"
 
-say "writing $SIZE bytes ($BLOCKS blocks) to $DEV at super block $BLOCK (5 GiB)"
+# Validate the complete source APFS header before touching the target.
+dd if="$SRC" of="$T/src" bs="$BS" count=1 2>/dev/null
+SRC_MAGIC=$(od -An -tx1 -j32 -N4 "$T/src" | tr -d '[:space:]')
+[ "$SRC_MAGIC" = 4e585342 ] || { rm -rf "$T"; fail "$SRC is not an APFS image"; }
+SRC_BS=$(od -An -tu4 -j36 -N4 "$T/src" | tr -d '[:space:]')
+set -- $(od -An -tu4 -j40 -N8 "$T/src")
+SRC_BLOCKS=$(awk -v lo="$1" -v hi="$2" 'BEGIN { printf "%.0f", lo + hi * 4294967296 }')
+[ "$SRC_BS" = "$BS" ] && [ "$SRC_BLOCKS" = "$BLOCKS" ] || {
+	rm -rf "$T"
+	fail "$SRC has inconsistent APFS block size/count"
+}
+
+# Accept either an existing HackiOS image at this exact offset, or a completely zeroed
+# destination span for a first install. Any other contents need a free-space audit first.
+dd if="$DEV" of="$T/old" bs="$BS" skip="$BLOCK" count=1 2>/dev/null
+OLD_MAGIC=$(od -An -tx1 -j32 -N4 "$T/old" | tr -d '[:space:]')
+if [ "$OLD_MAGIC" = 4e585342 ]; then
+	OLD_BS=$(od -An -tu4 -j36 -N4 "$T/old" | tr -d '[:space:]')
+	set -- $(od -An -tu4 -j40 -N8 "$T/old")
+	OLD_BLOCKS=$(awk -v lo="$1" -v hi="$2" 'BEGIN { printf "%.0f", lo + hi * 4294967296 }')
+	[ "$OLD_BS" = "$BS" ] && [ "$OLD_BLOCKS" -gt 0 ] || {
+		rm -rf "$T"
+		fail "the existing image has an invalid APFS block size/count"
+	}
+	awk -v b="$BLOCK" -v old="$OLD_BLOCKS" -v d="$DSZ" \
+		'BEGIN { exit !((b + old) * 8 <= d) }' || {
+		rm -rf "$T"
+		fail "the existing APFS image runs past the vayu super slot"
+	}
+	awk -v n="$BLOCKS" -v old="$OLD_BLOCKS" 'BEGIN { exit !(n <= old + 4096) }' || {
+		rm -rf "$T"
+		fail "new image grows by more than 16 MiB; audit the super free-space layout first"
+	}
+	say "updating the existing vayu APFS slot: $OLD_BLOCKS -> $BLOCKS blocks"
+else
+	NONZERO=$(dd if="$DEV" bs="$BS" skip="$BLOCK" count="$BLOCKS" 2>/dev/null | tr -d '\000' | wc -c)
+	[ "$NONZERO" -eq 0 ] || {
+		rm -rf "$T"
+		fail "destination is neither an APFS image nor all zero; refusing first write"
+	}
+	say "provisioning a zeroed vayu APFS slot: $BLOCKS blocks"
+fi
+awk -v b="$BLOCK" -v n="$BLOCKS" -v d="$DSZ" 'BEGIN { exit !((b + n) * 8 <= d) }' || {
+	rm -rf "$T"
+	fail "the APFS image does not fit in the vayu super slot"
+}
 dd if="$SRC" of="$DEV" bs=1M seek="$SEEK_MB" conv=notrunc 2>/dev/null ||
 	dd if="$SRC" of="$DEV" bs="$BS" seek="$BLOCK"
 sync
 
-# spot check the first and the last block: a write that did not land is a boot that cannot work
-T=$(mktemp -d 2>/dev/null || echo "/data/local/tmp/sysimg.$$")
-mkdir -p "$T"
+# Spot-check both ends; the full image is hash-verified by the host after this script returns.
 dd if="$SRC" of="$T/a" bs="$BS" count=1 2>/dev/null
 dd if="$DEV" of="$T/b" bs="$BS" skip="$BLOCK" count=1 2>/dev/null
 cmp -s "$T/a" "$T/b" || { rm -rf "$T"; fail "the first block did not read back the same"; }
-LAST=$((BLOCK + BLOCKS - 1))
+LAST=$(awk -v b="$BLOCK" -v n="$BLOCKS" 'BEGIN { printf "%.0f", b + n - 1 }')
 dd if="$SRC" of="$T/a" bs="$BS" skip=$((BLOCKS - 1)) count=1 2>/dev/null
 dd if="$DEV" of="$T/b" bs="$BS" skip="$LAST" count=1 2>/dev/null
 cmp -s "$T/a" "$T/b" || { rm -rf "$T"; fail "the last block did not read back the same"; }

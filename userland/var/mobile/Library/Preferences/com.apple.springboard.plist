@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BKNoWatchdogs</key>
+	<true/>
+	<key>FBLaunchWatchdogScale</key>
+	<real>20.0</real>
+	<key>SBIconVisibility</key>
+	<dict>
+		<key>com.apple.camera</key>
+		<true/>
+	</dict>
+	<key>SBIconVisibilityDefaultVisible</key>
+	<dict>
+		<key>com.apple.camera</key>
+		<true/>
+	</dict>
+	<key>SBShowBatteryPercentage</key>
+	<true/>
+</dict>
+</plist>

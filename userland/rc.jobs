@@ -1,0 +1,6 @@
+# Commands run by the launchd job com.redwood.demo (see com.redwood.demo.plist).
+# Apply saved vibration settings before services settle
+/redwood/VayuHaptic.app/VayuHaptic --restore 2>/dev/null &
+/redwood/bin/sound_test wait 30 route system 1100 haptic &
+# Register bundled and TrollStore apps sequentially once SpringBoard and lsd settle
+/var/jb/bin/sh /redwood/bin/register_apps.sh &

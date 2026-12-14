@@ -12,7 +12,7 @@
  *
  * vayu_usbnet=2 and =3 (which also need usb_handover=1) take the controller over instead: the
  * loader stops touching USB, and the kernel enumerates as a CDC-ECM device (2) and carries frames
- * between the host's usb0 and en0 (3). Above DWC3 that is bsd/dev/vayu_usbnet_ecm.c; the sequence
+ * between the host's usb0 and en2 (3). Above DWC3 that is bsd/dev/vayu_usbnet_ecm.c; the sequence
  * below is Linux's drivers/usb/dwc3, polled from one thread -- no interrupt is attached in this
  * tree (see hakios.ufshc.c, hakios.net.c).
  *
@@ -934,7 +934,7 @@ vayu_usbnet_thread(void *parameter, __unused wait_result_t result)
 	}
 
 	/*
-	 * en0 and its IOKit object at once, long before configd starts, so that configd meets it in its
+	 * en2 and its IOKit object at once, long before configd starts, so that configd meets it in its
 	 * first look at the interfaces (run 055212: published after the delay, configd made no service of
 	 * it and net_test's DHCP setservice had to). The link stays down until the host selects alternate 1.
 	 */

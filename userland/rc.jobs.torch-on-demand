@@ -1,0 +1,9 @@
+# Original bring-up diagnostics plus torch checked when mediaserverd is available on-demand.
+/redwood/bin/hello_dyn started by launchd
+/redwood/bin/svc_test
+/redwood/bin/surf_test
+/bin/ps -A
+/redwood/bin/mg_test
+/redwood/bin/cpu_test
+/redwood/bin/cpu_test 240 &
+/redwood/bin/torch_test wait 50 state level 1.0 wait 6 state off wait 1 state

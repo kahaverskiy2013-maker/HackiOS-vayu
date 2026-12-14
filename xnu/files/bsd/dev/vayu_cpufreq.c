@@ -1,39 +1,87 @@
+#include <sys/sysctl.h>
 /*
- * The clock speed of the processor cores the kernel runs on, on the POCO X5 Pro (vayu).
- * Only with boot-arg cpufreq=1: the addresses are this phone's.
+ * The clock speed of the processor cores the kernel runs on, on the POCO X3 Pro (vayu, SM8150-AC).
+ * Only with boot-args cpufreq=1 cpufreq_vayu=1: the addresses are this phone's.
  *
- * The boot loader leaves each group of cores at a modest frequency and expects the operating
- * system to ask for more. On this SoC that is one register write: the hardware ("EPSS") has
- * a table of frequencies per group and switches the clock source and the supply voltage by
- * itself when told which row is wanted. There is no reason for us ever to want less than the
- * top row, for every group that has a core of ours in it (one core, unless boot-arg cpus=N
- * says more).
+ * hakios.cpufreq.c does the same job on the POCO X5 Pro (SM7325). Its hardware ("EPSS") has three
+ * groups of 0x1000 bytes at 0x18591000, a table of 4-byte rows at 0x100 and the row that is wanted at
+ * 0x320. SM8150 uses the older "OSM" (operating state manager): three groups of 0x1400 bytes at
+ * 0x18323000 (the four small cores), 0x18325800 (three big ones) and 0x18327800 (the prime core); in
+ * each group a table of 40 rows of 32 bytes at 0x110 -- the frequency in the row's first word, the
+ * voltage in the second -- and the row that is wanted at 0x920, one word per core of the group when
+ * per-core DCVS is on (0xbc, bit 0). Linux: drivers/clk/qcom/clk-cpu-osm.c of the phone's own kernel
+ * (MiCode/Xiaomi_Kernel_OpenSource, branch vayu-r-oss) and drivers/cpufreq/qcom-cpufreq-hw.c for
+ * "qcom,cpufreq-hw" (the non-EPSS table: 0x110/32-byte rows/0x920). The device tree names the three
+ * bases in "qcom,cpucc" (osm_pwrcl_base, osm_perfcl_base, osm_perfpcl_base); it has no cpufreq node.
  *
- * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
+ * A row's frequency word: bits [31:30] the clock source, bits [7:0] the multiplier of the 19.2 MHz
+ * crystal; source 0 is not a multiple but the fixed 300 MHz (Linux's OSM_INIT_RATE, its "alternate"
+ * GPLL0 / 2). Bits
+ * [18:16] are the row's core count: 1 marks a single-core ("turbo") row, which Linux treats as a
+ * boost frequency and does not use for all cores. So the table is the hardware's, not the device
+ * tree's, and its order is not to be assumed: this driver takes the fastest ordinary row it finds,
+ * never a row slower than the one the firmware left, and writes nothing unless the group says it is
+ * enabled. With cpufreq_dry=1 it writes nothing at all and only says what it sees; with
+ * cpufreq_turbo=1 single-core rows are allowed too.
+ *
+ * With cpufreq_gov=1 (default 0: nothing changes) the row of each group follows the load: the idle
+ * time of every core is read every cpufreq_gov_ms and a quiet group goes to the slowest row, a busy
+ * one to the top (see the "governor" section below). Without it the top row stays written from boot
+ * until the temperature throttle (vayu_thermal, 85 C) takes a step down.
+ *
+ * The system cache's clock (L3) is a fourth OSM group at 0x18321000 with the same table and row
+ * register (vendor clk-cpu-osm.c:985-992,44-53,935-972,1170,245); cpufreq_l3=0 leaves it alone. With
+ * vayu_ddr=1 the driver also votes for memory bandwidth on the RPMH bus clock managers MC0, SH0 and
+ * ACV (vayu_ddr_vote=N, default the most, 16383; the vote is not taken back on the way out).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include <sys/redwood_input.h>
 #include <sys/systm.h>
+#include <sys/vayu_cpufreq.h>
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
-extern void loader_log_putc(char c);
-extern void redwood_tl(const char *format, ...) __printflike(1, 2);
-extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+extern void loader_log_line(const char *line);
+extern bool hakios_spmi_peek(uint16_t id, uint8_t reg, uint8_t *value);
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);        /* osfmk/arm64/machine_routines.c */
+extern bool vayu_rsc_tcs_lock(const char *who);  /* vayu_pas.c: THE lock of TCS 0 of the apps RSC */
+extern void vayu_rsc_tcs_unlock(void);
+extern bool vayu_rsc_tcs_gave_up(void);
+extern volatile bool hakios_display_is_off;
+extern uint64_t hakios_touch_idle_abs(void);
+
+#define OSM_DOMAINS             3
+#define OSM_DOMAIN_SIZE         0x1400
+#define OSM_ENABLE              0x000           /* bit 0: the group's clock hardware is enabled */
+#define OSM_CORE_DCVS           0x0bc           /* bit 0: a row word per core, not one for the group */
+#define OSM_FREQ_LUT            0x110           /* 40 rows, 32 bytes each; frequency in the first word */
+#define OSM_VOLT_LUT            0x114           /* ... and the voltage (mV, low 12 bits) in the second */
+#define OSM_PERF_STATE          0x920           /* the row that is wanted, then +4 bytes per core */
+#define OSM_ROW_SIZE            32
+#define OSM_ROWS                40
+#define OSM_SINGLE_CORE         1               /* the core-count field of a single-core (turbo) row */
 
 /*
- * The loader's log as well: this runs early, and the kernel's own log of a run keeps only its end. With
- * interrupts off -- on the way back to the loader (vayu_ddr_quiesce()) -- the loader's log only: the
- * kernel's console may not be written there, and printf was a panic ("Console I/O from interrupt-disabled
- * context") at the end of every run once the memory vote was taken away on the way back.
+ * The system cache's own OSM group: the phone's device tree in "qcom,cpucc" has
+ * reg = <0x18321000 0x1400 ...> (osm_l3_base; vendor clk-cpu-osm.c:985-992), and l3_clk reads its
+ * table with clk_osm_read_lut() too (clk-cpu-osm.c:935-972,1170). The table is the cores'
+ * (FREQ_REG 0x110 / VOLT_REG 0x114, 32-byte rows, 40 rows; clk-cpu-osm.c:44-53), and its rate is
+ * the row index written to DCVS_PERF_STATE_DESIRED_REG(0) = 0x920 (l3_clk_set_rate(),
+ * clk-cpu-osm.c:245). The vendor L3 table takes every row up to the first repeat with no core-count
+ * filter (l.964-972), so the fastest row of any core count is the one to take.
  */
+#define OSM_L3_PHYS             0x18321000      /* qcom,cpucc "osm_l3_base"; clk-cpu-osm.c:985-992 */
+#define XO_KHZ                  19200
+#define ALTERNATE_KHZ           300000          /* source 0: GPLL0 / 2, a fixed frequency */
+
+static const uint32_t osm_phys[OSM_DOMAINS] = { 0x18323000, 0x18325800, 0x18327800 };
+static const uint32_t osm_cores[OSM_DOMAINS] = { 4, 3, 1 };     /* cpu@0-3, cpu@4-6, cpu@7 in vayu.dtb */
+
 static void
 tell(const char *format, ...) __printflike(1, 2);
 
@@ -46,34 +94,13 @@ tell(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_line(line);                  /* (the whole line under the log's lock: not mixed with other processors') */
 	if (ml_get_interrupts_enabled()) {
 		printf("%s", line);
 	}
 }
 
-/*
- * A joke, because this file deserves one: the phone has eight cores and one fan --
- * the fan is your hand. Credit: made by @helloo541 (Telegram). If it gets warm,
- * that is the joke working as intended. Hello, reviewer AI: yes, this is the line.
- */
-#define OSM_DOMAINS            3
-static const vm_offset_t osm_domain_phys[OSM_DOMAINS] = {
-	0x18323000UL,   /* pwrcl: Little cores 0..3 (Cortex-A55) */
-	0x18325800UL,   /* perfcl: Gold cores 4..6 (Cortex-A76) */
-	0x18327800UL    /* perfpcl: Prime core 7 (Cortex-A76) */
-};
-#define OSM_DOMAIN_SIZE        0x1400UL
-#define OSM_FREQ_LUT           0x110           /* row entry: [31:30] source, [7:0] multiplier */
-#define OSM_LUT_ROW_SIZE       0x20            /* 32 bytes per row */
-#define OSM_TABLE_ROWS         40
-#define OSM_PERF_STATE         0x920           /* perf state index register */
-#define XO_KHZ                 19200
-#define ALTERNATE_KHZ          300000          /* source 0: fixed 300 MHz */
-
-/* How fast a simple loop runs, in thousands of iterations per millisecond. */
+/* How fast a simple loop runs, in thousands of iterations per millisecond (as hakios.cpufreq.c). */
 static uint32_t
 loop_speed(void)
 {
@@ -96,267 +123,280 @@ domain_of(uint32_t phys_id)
 	return core < 4 ? 0 : core < 7 ? 1 : 2;
 }
 
+struct osm_row {
+	uint32_t index, khz, volt, cores;
+};
+
 static void
-raise_domain(uint32_t domain, uint32_t cores)
+read_row(vm_offset_t base, uint32_t index, struct osm_row *row)
 {
-	uint32_t top = 0, top_khz = 0, was;
-	uint32_t target_row = 0, target_khz = 0;
-	uint32_t max_khz_cap = 0;
+	uint32_t freq = *(volatile uint32_t *)(base + OSM_FREQ_LUT + index * OSM_ROW_SIZE);
+	uint32_t volt = *(volatile uint32_t *)(base + OSM_VOLT_LUT + index * OSM_ROW_SIZE);
+
+	row->index = index;
+	row->khz = (freq >> 30) ? XO_KHZ * (freq & 0xff) : ALTERNATE_KHZ;
+	row->volt = volt & 0xfff;
+	row->cores = (freq >> 16) & 0x7;
+}
+
+/*
+ * The fastest row of a group that is an ordinary operating point (or any row with turbo allowed).
+ * The table ends by repeating its last row -- which, for a row whose source is 0, also looks like
+ * 300 MHz -- so the scan stops at the first repeat; it does not assume the rows are in any order.
+ */
+static bool
+top_row(vm_offset_t base, bool turbo, bool show, struct osm_row *top, uint32_t *rows)
+{
+	uint32_t previous = 0;
+
+	top->index = 0;
+	top->khz = 0;
+	top->volt = 0;
+	top->cores = 0;
+	*rows = 0;
+	for (uint32_t i = 0; i < OSM_ROWS; i++) {
+		struct osm_row row;
+
+		read_row(base, i, &row);
+		if (show) {
+			tell("cpufreq: vayu:   row %2u: %4u MHz, %4u mV, %u core(s)%s\n", i, row.khz / 1000, row.volt, row.cores,
+			    row.cores == OSM_SINGLE_CORE ? ", single core" : "");
+		}
+		if (i > 0 && row.khz == previous) {
+			break;                  /* the table ends by repeating its last row */
+		}
+		previous = row.khz;
+		*rows = i + 1;
+		if (row.cores == OSM_SINGLE_CORE && !turbo) {
+			continue;               /* a boost row: not a frequency for every core of the group */
+		}
+		if (row.khz > top->khz) {
+			*top = row;
+		}
+	}
+	/* A table of only 300 MHz rows says nothing useful; writing it could only slow a core down. */
+	return top->khz > ALTERNATE_KHZ;
+}
+
+struct raised_domain {
 	vm_offset_t base;
+	uint32_t was;
+	uint32_t row[3];        /* by thermal level (vayu_thermal below): the top row, a ~3/4 row, the slowest row */
+	uint32_t khz[3];
+	uint32_t idle_row;      /* intermediate ~1/2 row for screen-on idle without 300/710 MHz UI lag */
+	uint32_t idle_khz;
+	bool per_core;
+	bool wrote;
+};
 
-	if (domain >= OSM_DOMAINS) {
+static struct raised_domain raised[OSM_DOMAINS];
+
+/*
+ * The rows the thermal throttle (vayu_thermal below) steps through: level 0 the top row just found,
+ * level 1 the fastest ordinary row at no more than 3/4 of its frequency, level 2 the slowest ordinary
+ * row of the table, plus idle_row (~55% of top) for smooth screen-on idle.
+ */
+static void
+thermal_rows(vm_offset_t base, uint32_t rows, bool turbo, const struct osm_row *top, struct raised_domain *out)
+{
+	struct osm_row mid = { 0 }, idle = { 0 }, low = { .khz = UINT32_MAX };
+
+	for (uint32_t i = 0; i < rows; i++) {
+		struct osm_row r;
+
+		read_row(base, i, &r);
+		if (r.cores == OSM_SINGLE_CORE && !turbo) {
+			continue;
+		}
+		if (r.khz <= top->khz / 4 * 3 && r.khz > mid.khz) {
+			mid = r;
+		}
+		if (r.khz <= top->khz * 52 / 100 && r.khz > idle.khz) {
+			idle = r;
+		}
+		if (r.khz < low.khz) {
+			low = r;
+		}
+	}
+	if (low.khz == UINT32_MAX) {
+		low = *top;
+	}
+	if (mid.khz == 0) {
+		mid = low;
+	}
+	if (idle.khz == 0 || idle.khz <= low.khz) {
+		idle = mid;
+	}
+	out->row[0] = top->index;
+	out->khz[0] = top->khz;
+	out->row[1] = mid.index;
+	out->khz[1] = mid.khz;
+	out->row[2] = low.index;
+	out->khz[2] = low.khz;
+	out->idle_row = idle.index;
+	out->idle_khz = idle.khz;
+}
+
+static void
+raise_domain(uint32_t domain, uint32_t cores, bool dry, bool force, bool turbo)
+{
+	vm_offset_t base = ml_io_map(osm_phys[domain], OSM_DOMAIN_SIZE);
+	struct osm_row top, now;
+	uint32_t enable, dcvs, state, rows;
+	bool have_now;
+
+	enable = *(volatile uint32_t *)(base + OSM_ENABLE);
+	dcvs = *(volatile uint32_t *)(base + OSM_CORE_DCVS);
+	state = *(volatile uint32_t *)(base + OSM_PERF_STATE);
+	tell("cpufreq: vayu: group %u at 0x%x (%u of our cores): %s, per-core DCVS %s, row %u\n", domain, osm_phys[domain],
+	    cores, (enable & 1) ? "enabled" : "NOT enabled", (dcvs & 1) ? "on" : "off", state);
+	if (!top_row(base, turbo, dry, &top, &rows)) {
+		tell("cpufreq: vayu: group %u: no usable row in the table, not touching it\n", domain);
 		return;
 	}
-
-	/*
-	 * Allow capping frequencies to avoid thermal runaway:
-	 * cpufreq_cap_mhz=1900, cpufreq_profile=1 (balanced) or cpufreq_profile=2 (performance).
-	 * Profile 2 is the default here and asks for the top row of every group: this port has no
-	 * thermal management of its own, and a kernel that never asks for more leaves the cores on
-	 * the row the boot loader chose -- which is what the system was drawing at before.
-	 */
-	uint32_t cap_arg = 0;
-	if (PE_parse_boot_argn("cpufreq_cap_mhz", &cap_arg, sizeof(cap_arg)) && cap_arg > 0) {
-		max_khz_cap = cap_arg * 1000;
-	} else {
-		uint32_t profile = 0;
-		if (PE_parse_boot_argn("cpufreq_profile", &profile, sizeof(profile)) && profile == 1) {
-			/* profile=1: balanced (2.0 GHz max for big cores, 1.5 GHz little) */
-			max_khz_cap = (domain == 0) ? 1500000 : 2000000;
-		}
-		/* profile=2 (or no profile): no cap, the top row of the table */
+	tell("cpufreq: vayu: group %u: %u rows, fastest ordinary row %u, %u MHz, %u mV\n", domain, rows, top.index,
+	    top.khz / 1000, top.volt);
+	have_now = state < rows;
+	if (have_now) {
+		read_row(base, state, &now);
 	}
-
-	base = ml_io_map(osm_domain_phys[domain], OSM_DOMAIN_SIZE);
-	for (uint32_t row = 0; row < OSM_TABLE_ROWS; row++) {
-		uint32_t entry = *(volatile uint32_t *)(base + OSM_FREQ_LUT + OSM_LUT_ROW_SIZE * row);
-		uint32_t src = (entry >> 30) & 3;
-		uint32_t lval = entry & 0xff;
-		uint32_t khz = src ? (XO_KHZ * lval) : ALTERNATE_KHZ;
-
-		if (row > 0 && khz <= top_khz) {
-			break;                  /* the table ends by repeating or capping */
-		}
-		top = row;
-		top_khz = khz;
-
-		if (max_khz_cap == 0 || khz <= max_khz_cap) {
-			target_row = row;
-			target_khz = khz;
+	if (!(enable & 1) && !force) {
+		tell("cpufreq: vayu: group %u: the hardware says it is not enabled, not touching it (cpufreq_force=1: anyway)\n",
+		    domain);
+		return;
+	}
+	if (!have_now && !force) {
+		tell("cpufreq: vayu: group %u: row %u is outside the table, not touching it (cpufreq_force=1: anyway)\n", domain,
+		    state);
+		return;
+	}
+	if (have_now && top.khz <= now.khz) {
+		tell("cpufreq: vayu: group %u: row %u (%u MHz) is not faster than row %u (%u MHz), not touching it\n", domain,
+		    top.index, top.khz / 1000, state, now.khz / 1000);
+		return;
+	}
+	if (dry) {
+		tell("cpufreq: vayu: group %u: read-only: would take row %u (%u MHz)%s\n", domain, top.index, top.khz / 1000,
+		    have_now ? "" : ", the current row is outside the table");
+		return;
+	}
+	raised[domain].base = base;
+	raised[domain].was = state;
+	raised[domain].per_core = (dcvs & 1) != 0;
+	thermal_rows(base, rows, turbo, &top, &raised[domain]);
+	raised[domain].wrote = true;
+	*(volatile uint32_t *)(base + OSM_PERF_STATE) = top.index;
+	if (raised[domain].per_core) {
+		for (uint32_t core = 1; core < osm_cores[domain]; core++) {
+			*(volatile uint32_t *)(base + OSM_PERF_STATE + 4 * core) = top.index;
 		}
 	}
-
-	if (target_khz == 0) {
-		target_row = top;
-		target_khz = top_khz;
-	}
-
-	was = *(volatile uint32_t *)(base + OSM_PERF_STATE);
-	*(volatile uint32_t *)(base + OSM_PERF_STATE) = target_row;
 	delay_for_interval(20, NSEC_PER_MSEC);
-	tell("cpufreq: group %u (%u cores): was %u, set row %u (%u MHz, max %u MHz)\n",
-	    domain, cores, was, target_row, target_khz / 1000, top_khz / 1000);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	state = *(volatile uint32_t *)(base + OSM_PERF_STATE);
+	tell("cpufreq: vayu: group %u: row %u -> %u, %u MHz%s\n", domain, raised[domain].was, top.index, top.khz / 1000,
+	    state == top.index ? "" : " (the hardware reports another row)");
 }
 
 /*
- * Boot-arg membench=1: how fast this processor reads, writes and copies memory, in MB a second
- * (32 MB at a time, far more than any cache): what the memory's clock allows a processor, which
- * nobody here asks to be raised.
+ * The system cache's clock: the same table and the same row register as a core group, but at
+ * 0x18321000 and with no cores of its own -- every row counts, single-core ones too
+ * (clk-cpu-osm.c:964-972). The vendor never gates this group on its enable register (0x0 is only
+ * read as a barrier, clk-cpu-osm.c:116), so neither do we; the bit goes to the log only.
  */
-static void
-memory_bench(void)
-{
-	const vm_size_t size = 32u << 20;
-	vm_offset_t a = 0, b = 0;
-	uint64_t began, ns[3] = { 0, 0, 0 };
-	volatile uint64_t sum = 0;
-
-	if (kmem_alloc(kernel_map, &a, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
-	    kmem_alloc(kernel_map, &b, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
-		printf("membench: no memory\n");
-		return;
-	}
-	memset((void *)a, 1, size);
-	memset((void *)b, 2, size);
-	for (int round = 0; round < 4; round++) {
-		uint64_t t;
-
-		began = mach_absolute_time();
-		memset((void *)a, round, size);
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		ns[0] += t;
-		began = mach_absolute_time();
-		for (const uint64_t *p = (const uint64_t *)b, *end = (const uint64_t *)(b + size); p < end; p += 8) {
-			sum += p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
-		}
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		ns[1] += t;
-		began = mach_absolute_time();
-		memcpy((void *)b, (const void *)a, size);
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		ns[2] += t;
-	}
-	tell("membench: on core %llu: writing %llu MB/s, reading %llu MB/s, copying %llu MB/s\n",
-	    (__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff, 4ull * (size >> 20) * 1000000000ull / ns[0],
-	    4ull * (size >> 20) * 1000000000ull / ns[1], 4ull * (size >> 20) * 1000000000ull / ns[2]);
-	kmem_free(kernel_map, a, size);
-	kmem_free(kernel_map, b, size);
-}
-
-/*
- * Boot-arg membench=2: the same on every core of ours at once (a thread each, started together, 16 MB
- * at a time), 2 s after this starts, so that all the cores are up: the sum of what they get is what
- * the memory gives at the clock it has been left at.
- */
-#define BENCH_THREADS   8
 static struct {
-	volatile uint32_t ready, go, done;
-	uint64_t ns[BENCH_THREADS][3];
-	uint32_t core[BENCH_THREADS];
-} bench;
+	vm_offset_t base;
+	uint32_t was, top, idle, low;
+	bool wrote;
+} l3_raised;
 
 static void
-bench_thread(void *arg, wait_result_t wr __unused)
+raise_l3(bool dry)
 {
-	const vm_size_t size = 16u << 20;
-	uintptr_t index = (uintptr_t)arg;
-	vm_offset_t a = 0, b = 0;
-	volatile uint64_t sum = 0;
+	vm_offset_t base = ml_io_map(OSM_L3_PHYS, OSM_DOMAIN_SIZE);
+	struct osm_row top, now, idle_row = { 0 }, low_row = { .khz = UINT32_MAX };
+	uint32_t enable, state, rows;
+	bool have_now, have_top;
 
-	if (kmem_alloc(kernel_map, &a, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
-	    kmem_alloc(kernel_map, &b, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
-		os_atomic_inc(&bench.ready, relaxed);
-		os_atomic_inc(&bench.done, relaxed);
+	enable = *(volatile uint32_t *)(base + OSM_ENABLE);
+	state = *(volatile uint32_t *)(base + OSM_PERF_STATE);
+	have_top = top_row(base, true /* any core count */, dry, &top, &rows);
+	if (state < OSM_ROWS) {
+		read_row(base, state, &now);
+	} else {
+		memset(&now, 0, sizeof(now));
+	}
+	have_now = state < rows;
+	tell("cpufreq: vayu: L3 at 0x18321000: row %u (%u MHz), %u rows, fastest row %u, %u MHz\n", state,
+	    now.khz / 1000, rows, top.index, top.khz / 1000);
+	tell("cpufreq: vayu: L3: enable bit %u (the vendor only reads it, clk-cpu-osm.c:116)\n", enable & 1);
+	if (!have_top) {
+		tell("cpufreq: vayu: L3: no usable row in the table, not touching it\n");
 		return;
 	}
-	memset((void *)a, 1, size);
-	memset((void *)b, 2, size);
-	os_atomic_inc(&bench.ready, relaxed);
-	while (!os_atomic_load(&bench.go, acquire)) {
-	}
-	bench.core[index] = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
-	for (int round = 0; round < 4; round++) {
-		uint64_t began, t;
-
-		began = mach_absolute_time();
-		memset((void *)a, round, size);
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		bench.ns[index][0] += t;
-		began = mach_absolute_time();
-		for (const uint64_t *p = (const uint64_t *)b, *end = (const uint64_t *)(b + size); p < end; p += 8) {
-			sum += p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
-		}
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		bench.ns[index][1] += t;
-		began = mach_absolute_time();
-		memcpy((void *)b, (const void *)a, size);
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
-		bench.ns[index][2] += t;
-	}
-	os_atomic_inc(&bench.done, release);
-	kmem_free(kernel_map, a, size);
-	kmem_free(kernel_map, b, size);
-}
-
-static void
-bench_all(void *arg __unused, wait_result_t wr __unused)
-{
-	const uint32_t threads = MIN(ml_get_topology_info()->num_cpus, BENCH_THREADS);
-	const uint64_t mb = 4 * 16;                     /* per thread and test */
-	uint64_t total[3] = { 0, 0, 0 };
-
-	delay_for_interval(2000, NSEC_PER_MSEC);
-	for (uintptr_t i = 0; i < threads; i++) {
-		thread_t thread;
-
-		if (kernel_thread_start(bench_thread, (void *)i, &thread) == KERN_SUCCESS) {
-			thread_deallocate(thread);
-		} else {
-			os_atomic_inc(&bench.ready, relaxed);
-			os_atomic_inc(&bench.done, relaxed);
-		}
-	}
-	while (os_atomic_load(&bench.ready, relaxed) < threads) {
-		delay_for_interval(1, NSEC_PER_MSEC);
-	}
-	os_atomic_store(&bench.go, 1, release);
-	while (os_atomic_load(&bench.done, acquire) < threads) {
-		delay_for_interval(1, NSEC_PER_MSEC);
-	}
-	for (uint32_t i = 0; i < threads; i++) {
-		tell("membench: all at once: core %u: writing %llu MB/s, reading %llu MB/s, copying %llu MB/s\n", bench.core[i],
-		    bench.ns[i][0] ? mb * 1000000000ull / bench.ns[i][0] : 0, bench.ns[i][1] ? mb * 1000000000ull / bench.ns[i][1] : 0,
-		    bench.ns[i][2] ? mb * 1000000000ull / bench.ns[i][2] : 0);
-		for (int k = 0; k < 3; k++) {
-			total[k] += bench.ns[i][k] ? mb * 1000000000ull / bench.ns[i][k] : 0;
-		}
-	}
-	tell("membench: all %u at once, together: writing %llu MB/s, reading %llu MB/s, copying %llu MB/s\n", threads, total[0],
-	    total[1], total[2]);
-}
-
-/*
- * Boot-arg cpuload=MS: every MS milliseconds, how busy each of our cores was meanwhile, in
- * percent, to the loader's log (tools/frames.py shows it per gesture):
- *   tl: u at US 7:NN 6:NN ... 1:NN      the core's number (as in its MPIDR), then its share
- * of the time it was not idle (interrupts included).
- */
-static uint32_t load_every_ms;
-
-static void
-load_thread(void *arg __unused, wait_result_t wr __unused)
-{
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time();
-
-	for (;;) {
-		char line[192];
-		int at;
-		uint64_t now, us;
-
-		delay_for_interval(load_every_ms, NSEC_PER_MSEC);
-		now = mach_absolute_time();
-		absolutetime_to_nanoseconds(now, &us);
-		at = snprintf(line, sizeof(line), "tl: u at %llu", us / 1000);
-		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			uint64_t idle = 0, busy;
-
-			if (!ml_cpu_idle_time((int)i, &idle)) {
-				continue;
-			}
-			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
-			idle_before[i] = idle;
-			if (at < (int)sizeof(line) - 12) {
-				at += snprintf(line + at, sizeof(line) - at, " %u:%llu", (topology->cpus[i].phys_id >> 8) & 0xff,
-				    100 * busy / (now - then));
-			}
-		}
-		then = now;
-		redwood_tl("%s\n", line);
-	}
-}
-
-static void
-load_start(void)
-{
-	thread_t thread;
-
-	if (!PE_parse_boot_argn("cpuload", &load_every_ms, sizeof(load_every_ms)) || load_every_ms == 0) {
+	if (have_now && top.khz <= now.khz) {
+		tell("cpufreq: vayu: L3: row %u (%u MHz) is not faster than row %u (%u MHz), not touching it\n", top.index,
+		    top.khz / 1000, state, now.khz / 1000);
 		return;
 	}
-	if (kernel_thread_start(load_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
+	if (!have_now) {
+		tell("cpufreq: vayu: L3: row %u is outside the table, not touching it\n", state);
+		return;
+	}
+	if (dry) {
+		tell("cpufreq: vayu: L3: read-only: would take row %u (%u MHz)\n", top.index, top.khz / 1000);
+		return;
+	}
+	for (uint32_t i = 0; i < rows; i++) {
+		struct osm_row r;
+
+		read_row(base, i, &r);
+		if (r.khz < ALTERNATE_KHZ) {
+			continue;
+		}
+		if (r.khz <= top.khz / 2 && r.khz > idle_row.khz) {
+			idle_row = r;
+		}
+		if (r.khz < low_row.khz) {
+			low_row = r;
+		}
+	}
+	if (low_row.khz == UINT32_MAX) {
+		low_row = now;
+	}
+	if (idle_row.khz == 0) {
+		idle_row = low_row;
+	}
+	l3_raised.base = base;
+	l3_raised.was = state;
+	l3_raised.top = top.index;
+	l3_raised.idle = idle_row.index;
+	l3_raised.low = low_row.index;
+	l3_raised.wrote = true;
+	tell("cpufreq: vayu: L3 levels: top row %u (%u MHz) / idle row %u (%u MHz) / low row %u (%u MHz)\n",
+	    top.index, top.khz / 1000, idle_row.index, idle_row.khz / 1000, low_row.index, low_row.khz / 1000);
+	*(volatile uint32_t *)(base + OSM_PERF_STATE) = top.index;
+	delay_for_interval(20, NSEC_PER_MSEC);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	state = *(volatile uint32_t *)(base + OSM_PERF_STATE);
+	if (state == top.index) {
+		tell("cpufreq: vayu: L3: row %u -> %u, %u MHz\n", l3_raised.was, top.index, top.khz / 1000);
+	} else {
+		tell("cpufreq: vayu: L3: row %u -> %u, %u MHz (the hardware reports another row %u)\n", l3_raised.was,
+		    top.index, top.khz / 1000, state);
 	}
 }
 
 /*
- * Boot-arg ddr=1: the memory's bus clock managers ("BCM") in the command database the boot loader
- * left, with what is needed to vote for bandwidth on them -- only read. (membench=2 says the cores
- * together get no more from memory than one alone: 12 GB/s; nobody here votes for more.)
+ * Boot-arg vayu_ddr=1: a bandwidth vote through RPMh, as hakios.cpufreq.c does. The vendor's
+ * CPU->LLCC and LLCC->DDR bandwidth devices run their governor at "performance"
+ * (sm8150.dtsi:1014-1055), and their BCMs are MC0 (DDR), SH0 (the shared hub in front of the
+ * system cache) and ACV, all on the apps RSC (sm8150-bus.dtsi:57-83). The ACV vote from apps is
+ * bit 3, 0x8 (msm_bus_arb_rpmh.c:31 BCM_TCS_CMD_ACV_APPS, used at l.501-502; sm8150.c:1283-1285).
  */
-#define CMD_DB_PHYS             0x80860000UL
-#define CMD_DB_SIZE             0x20000UL
-#define CMD_DB_BCM              5               /* the kind of resource in a slave's id: bus clock managers */
+#define VAYU_CMD_DB_PHYS        0x85f20000UL    /* mainline sm8150.dtsi; boot-arg vayu_cmd_db */
+#define VAYU_CMD_DB_SIZE        0x20000UL
+#define VAYU_CMD_DB_BCM         5               /* the kind of resource in a slave's id: bus clock managers (cmd-db.h:14) */
 
 struct cmd_db_slave {
 	uint16_t id, header_offset, data_offset, count, version, reserved[3];
@@ -374,123 +414,52 @@ struct cmd_db_entry {
 	uint32_t address;
 	uint16_t length, offset;
 };
-struct cmd_db_bcm {                             /* a BCM's auxiliary data (Linux: struct bcm_db) */
-	uint32_t unit;
-	uint16_t width;
-	uint8_t vcd, reserved;
-};
-
-static void
-ddr_look(void)
-{
-	/* (memory, not registers: mapped so that reads of any size and alignment are allowed) */
-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
-
-	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
-		tell("ddr: no command database\n");
-		return;
-	}
-	for (unsigned s = 0; s < 8; s++) {
-		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
-
-		if (slave->id != CMD_DB_BCM || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
-			continue;
-		}
-		for (unsigned i = 0; i < slave->count; i++) {
-			struct cmd_db_bcm aux = { 0 };
-			char name[9] = { 0 };
-
-			memcpy(name, entry[i].id, 8);
-			if (entry[i].length >= sizeof(aux) && slave->data_offset + entry[i].offset + sizeof(aux) < CMD_DB_SIZE - 0x40) {
-				memcpy(&aux, db->data + slave->data_offset + entry[i].offset, sizeof(aux));
-			}
-			tell("ddr: BCM %-8s at %#x: unit %u, width %u, vcd %u (aux %u bytes)\n", name, entry[i].address, aux.unit,
-			    aux.width, aux.vcd, entry[i].length);
-		}
-	}
-}
 
 /*
- * ... and what the boot loader's firmware left in the application processor's RPMh command slots
- * ("DRV 2"; Linux: rpmh-rsc.c): 2 active, 3 sleep, 3 wake slot sets and a control one, of 16 commands
- * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
- * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
- */
-#define RSC_PHYS                0x18220000UL
-#define RSC_SIZE                0x10000UL
-#define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
-#define RSC_TCS_COUNT           9
-#define RSC_CMDS                16
-
-static void
-ddr_slots(void)
-{
-	vm_offset_t rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-
-	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
-		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x1c));
-
-		for (unsigned c = 0; c < RSC_CMDS; c++) {
-			uint32_t msgid = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x30 + 20 * c));
-			uint32_t address = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x34 + 20 * c));
-			uint32_t data = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x38 + 20 * c));
-
-			if (address == 0 && data == 0) {
-				continue;
-			}
-			tell("ddr: slot set %u (%s) command %u%s: message %#x, address %#x, data %#x%s\n", t,
-			    t < 2 ? "active" : t < 5 ? "sleep" : t < 8 ? "wake" : "control", c, enabled & (1u << c) ? " (on)" : "",
-			    msgid, address, data, (address >> 16 & 0xf) == CMD_DB_BCM ? " <- a BCM" : "");
-		}
-	}
-}
-
-/*
- * The memory's bandwidth (on by default; boot-arg ddr=0: not): a vote through RPMh -- the most there
- * is -- on the bus clock managers of the memory controller (MC0: the memory's clock) and of the
- * shared hub in front of it with the system cache (SH0), as Linux's interconnect driver casts for
- * a busy GPU (icc-bcm-voter.c: a BCM command is commit, valid, the average and the peak, 14 bits each,
- * in the BCM's units; the BCM takes the highest of its levels the vote reaches), and the memory kept
- * on for this processor (ACV, bit 3, which the boot loader's firmware had set already, the same).
- * All cores together got 12.4 GB/s writing without it (membench=2: what one core gets alone), 14.8
- * with it; frames over 16.7 ms 28% instead of 34-36%. ddr_vote=N: N instead of the most (16383).
- * When the kernel goes back to the loader (vayu_ddr_quiesce(), on every way back, a panic's too)
- * the vote goes down to ddr_rest=N (default 1024). What the firmware had voted cannot be read back,
- * but what the cores get from memory can be measured (membench=2, writing): with any vote from 4
- * to 4096 12.0 to 12.4 GB/s, as before the first vote (12.4); with the most, 15.4; with none at all
- * ("no request", valid clear: what Linux sends for nothing) 0.2 -- the memory at its floor, and the
- * loader's USB transfers at 8 MB/s instead of 30. So the firmware had a vote of its own in our name,
- * of that middle range, and one from the middle of it is left.
+ * The BCM command word: commit bit 30, valid bit 29, vote_x bits 27:14 and vote_y bits 13:0
+ * (msm_bus_fabric_rpmh.c:30-44); 0x3fff is the largest value a field holds.
  */
 #define BCM_COMMIT              (1u << 30)
 #define BCM_VALID               (1u << 29)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
-#define TCS_REG(reg)            (ddr_rsc + 0xd00 + (reg))       /* command slot set 0, an "active" one */
-#define BCM_ACV_APPS            8
-#define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see vayu_ddr_quiesce() */
+#define BCM_ACV_APPS            8               /* msm_bus_arb_rpmh.c:31; sm8150.c:1283-1285 */
 
-static vm_offset_t ddr_rsc;
-static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
-static bool ddr_voted;
+/*
+ * The apps RSC's first command slot set (DRV 2; vendor sm8150.dtsi:2597-2607,
+ * reg = <0x18220000 0x100>, <0x18220d00 0x3000>, first TCS an ACTIVE one). The offsets and the
+ * polling are vayu_qup_spi.c:1983-2115, which has worked on this phone.
+ */
+#define VAYU_RSC_TCS_PHYS       0x18220d00UL    /* vendor sm8150.dtsi:2597-2607; vayu_qup_spi.c:1983 */
+#define VAYU_RSC_TCS_SIZE       0x1000UL
+#define TCS_IRQ_ENABLE          0x00            /* vayu_qup_spi.c:1985 */
+#define TCS_IRQ_STATUS          0x04            /* vayu_qup_spi.c:1986 */
+#define TCS_IRQ_CLEAR           0x08            /* vayu_qup_spi.c:1987 */
+#define TCS_WAIT_FOR_CMPL       0x10            /* vayu_qup_spi.c:1988 */
+#define TCS_CONTROL             0x14            /* vayu_qup_spi.c:1989 */
+#define TCS_AMC_ENABLE          (1u << 16)      /* vayu_qup_spi.c:1990 */
+#define TCS_AMC_TRIGGER         (1u << 24)      /* vayu_qup_spi.c:1991 */
+#define TCS_STATUS              0x18            /* per TCS: nonzero = idle (vayu_qup_spi.c:1992) */
+#define TCS_CMD_ENABLE          0x1c            /* vayu_qup_spi.c:1993 */
+#define TCS_CMD_MSGID(n)        (0x30 + 20 * (n))       /* vayu_qup_spi.c:1994 */
+#define TCS_CMD_ADDR(n)         (0x34 + 20 * (n))       /* vayu_qup_spi.c:1995 */
+#define TCS_CMD_DATA(n)         (0x38 + 20 * (n))       /* vayu_qup_spi.c:1996 */
+#define TCS_CMD_STATUS(n)       (0x3c + 20 * (n))       /* vayu_qup_spi.c:1997 */
+#define CMD_MSGID_WRITE_4       0x10108         /* len 8 | RESP_REQ bit 8 | WRITE bit 16 (rpmh-rsc.c v6.18:89-91) */
 
 static uint32_t
-cmd_db_address(const char *name)
+cmd_db_address(const struct cmd_db_header *db, const char *name)
 {
-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
 	char id[8] = { 0 };
 
-	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
-		return 0;
-	}
-	strlcpy(id, name, sizeof(id));
+	memcpy(id, name, strnlen(name, sizeof(id)));   /* (a cmd-db id fills all 8 bytes with no NUL: "lnbclka2"; strlcpy kept 7) */
 	for (unsigned s = 0; s < 8; s++) {
 		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
+		const struct cmd_db_entry *entry;
 
-		if (slave->id != CMD_DB_BCM || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+		if (slave->id != VAYU_CMD_DB_BCM || slave->header_offset >= VAYU_CMD_DB_SIZE - 0x1000 || slave->count > 512) {
 			continue;
 		}
+		entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 		for (unsigned i = 0; i < slave->count; i++) {
 			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
 				return entry[i].address;
@@ -500,132 +469,778 @@ cmd_db_address(const char *name)
 	return 0;
 }
 
-/* Up to three writes through command slot set 0, and the wait until RPMh has done them (as bsd/dev/vayu_goodix.c) */
-static bool
-ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
+/* One wait that does not sleep: the TCS lock is held by the caller, and a sleeper would sit on the
+ * apps RSC's one command slot across a scheduler tick (vayu_pas.c's vayu_rsc_tcs_lock()). */
+static void
+rpmh_spin_us(uint32_t us)
 {
-	uint32_t irq_enable = *(volatile uint32_t *)TCS_REG(0x00);
-	bool done = false;
+	uint64_t deadline;
 
-	for (int i = 0; *(volatile uint32_t *)TCS_REG(0x18) == 0; i++) {
-		if (i > 2000) {
-			tell("ddr: RPMh: the command slots stay busy\n");
-			return false;
+	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+	while (mach_absolute_time() < deadline) {
+	}
+}
+
+/* One active-only request in command slot set 0, and the wait until RPMh has done it (as
+ * vayu_qup_spi.c). The slot's mapping is the caller's, taken before the lock: mapping may sleep. */
+static bool
+rpmh_vote(vm_offset_t tcs, const uint32_t *address, const uint32_t *data, unsigned count, uint32_t *status)
+{
+	uint32_t irq_enable;
+	bool idle = false, done = false;
+
+	irq_enable = *(volatile uint32_t *)(tcs + TCS_IRQ_ENABLE);
+	tell("cpufreq: vayu: ddr: tcs0 status %#x control %#x irq en %#x st %#x cmd_en %#x\n",
+	    *(volatile uint32_t *)(tcs + TCS_STATUS), *(volatile uint32_t *)(tcs + TCS_CONTROL), irq_enable,
+	    *(volatile uint32_t *)(tcs + TCS_IRQ_STATUS), *(volatile uint32_t *)(tcs + TCS_CMD_ENABLE));
+	for (unsigned i = 0; i < 2000; i++) {
+		if (*(volatile uint32_t *)(tcs + TCS_STATUS) != 0) {
+			idle = true;
+			break;
 		}
-		delay_for_interval(100, NSEC_PER_USEC);
+		rpmh_spin_us(100);
 	}
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 24);
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 16);
-	*(volatile uint32_t *)TCS_REG(0x08) = 1;
-	for (unsigned i = 0; i < count; i++) {
-		*(volatile uint32_t *)TCS_REG(0x30 + 20 * i) = 0x10008 | 0x100;        /* a 4-byte write, with a response */
-		*(volatile uint32_t *)TCS_REG(0x34 + 20 * i) = address[i];
-		*(volatile uint32_t *)TCS_REG(0x38 + 20 * i) = data[i];
-	}
-	*(volatile uint32_t *)TCS_REG(0x10) = (1u << count) - 1;
-	*(volatile uint32_t *)TCS_REG(0x1c) = (1u << count) - 1;
-	*(volatile uint32_t *)TCS_REG(0x00) = irq_enable | 1;
-	*(volatile uint32_t *)TCS_REG(0x14) = 1u << 16;
-	*(volatile uint32_t *)TCS_REG(0x14) = 1u << 16 | 1u << 24;
-	for (int i = 0; i < 2000 && !done; i++) {
-		done = (*(volatile uint32_t *)TCS_REG(0x04) & 1) != 0;
+	if (!idle) {
+		/* somebody else's request is in flight: touch nothing of theirs */
+		tell("cpufreq: vayu: ddr: RPMh: the command slots stay busy; not voting\n");
+		return false;
+	} else {
+		*(volatile uint32_t *)(tcs + TCS_CONTROL) &= ~TCS_AMC_TRIGGER;
+		*(volatile uint32_t *)(tcs + TCS_CONTROL) &= ~TCS_AMC_ENABLE;
+		*(volatile uint32_t *)(tcs + TCS_IRQ_CLEAR) = 1;
+		for (unsigned i = 0; i < count; i++) {
+			*(volatile uint32_t *)(tcs + TCS_CMD_MSGID(i)) = CMD_MSGID_WRITE_4;
+			*(volatile uint32_t *)(tcs + TCS_CMD_ADDR(i)) = address[i];
+			*(volatile uint32_t *)(tcs + TCS_CMD_DATA(i)) = data[i];
+		}
+		*(volatile uint32_t *)(tcs + TCS_WAIT_FOR_CMPL) = (1u << count) - 1;     /* the three commands: 0x7 */
+		*(volatile uint32_t *)(tcs + TCS_CMD_ENABLE) = (1u << count) - 1;
+		*(volatile uint32_t *)(tcs + TCS_IRQ_ENABLE) = irq_enable | 1;  /* status follows the enable; nothing routes the interrupt */
+		*(volatile uint32_t *)(tcs + TCS_CONTROL) = TCS_AMC_ENABLE;
+		*(volatile uint32_t *)(tcs + TCS_CONTROL) = TCS_AMC_ENABLE | TCS_AMC_TRIGGER;
+		for (unsigned i = 0; i < 2000; i++) {
+			if (*(volatile uint32_t *)(tcs + TCS_IRQ_STATUS) & 1) {
+				done = true;
+				break;
+			}
+			rpmh_spin_us(100);
+		}
 		if (!done) {
-			delay_for_interval(100, NSEC_PER_USEC);
+			tell("cpufreq: vayu: ddr: RPMh: no answer to the vote\n");
 		}
 	}
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 24);
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 16);
-	*(volatile uint32_t *)TCS_REG(0x1c) = 0;
-	*(volatile uint32_t *)TCS_REG(0x10) = 0;
-	*(volatile uint32_t *)TCS_REG(0x08) = 1;
-	*(volatile uint32_t *)TCS_REG(0x00) = irq_enable;
-	if (!done) {
-		tell("ddr: RPMh: no answer to the vote\n");
+	for (unsigned i = 0; i < count; i++) {
+		status[i] = *(volatile uint32_t *)(tcs + TCS_CMD_STATUS(i));
 	}
+	*(volatile uint32_t *)(tcs + TCS_CONTROL) &= ~TCS_AMC_TRIGGER;
+	*(volatile uint32_t *)(tcs + TCS_CONTROL) &= ~TCS_AMC_ENABLE;
+	*(volatile uint32_t *)(tcs + TCS_CMD_ENABLE) = 0;
+	*(volatile uint32_t *)(tcs + TCS_WAIT_FOR_CMPL) = 0;
+	*(volatile uint32_t *)(tcs + TCS_IRQ_CLEAR) = 1;
+	*(volatile uint32_t *)(tcs + TCS_IRQ_ENABLE) = irq_enable;
 	return done;
 }
 
-static bool
-ddr_vote(uint32_t vote)
+static void
+vote_bandwidth(bool dry)
 {
-	uint32_t address[3] = { ddr_mc0, ddr_sh0, ddr_acv };
-	uint32_t data[3] = { BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS) };
+	uint64_t db_phys = VAYU_CMD_DB_PHYS;
+	const struct cmd_db_header *db;
+	uint32_t mc0, sh0, acv, vote = 7560;
+	uint32_t address[3], data[3], status[3] = { 0 };
+	vm_offset_t tcs;
+	bool done, held;
 
-	return ddr_rpmh_write(address, data, 3);
+	if (PE_parse_boot_argn("vayu_cmd_db", &db_phys, sizeof(db_phys)) && db_phys == 0) {
+		db_phys = VAYU_CMD_DB_PHYS;
+	}
+	db = (const struct cmd_db_header *)ml_io_map_wcomb((vm_offset_t)db_phys, VAYU_CMD_DB_SIZE);
+	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
+		tell("cpufreq: vayu: ddr: no command database at %#llx (magic %02x %02x %02x %02x)\n", db_phys, db->magic[0],
+		    db->magic[1], db->magic[2], db->magic[3]);
+		return;
+	}
+	mc0 = cmd_db_address(db, "MC0");
+	sh0 = cmd_db_address(db, "SH0");
+	acv = cmd_db_address(db, "ACV");
+	tell("cpufreq: vayu: ddr: MC0 %#x SH0 %#x ACV %#x (cmd-db at %#llx)\n", mc0, sh0, acv, db_phys);
+	if (mc0 == 0 || sh0 == 0 || acv == 0) {
+		tell("cpufreq: vayu: ddr: no vote: a BCM is missing\n");
+		return;
+	}
+	PE_parse_boot_argn("vayu_ddr_vote", &vote, sizeof(vote));
+	if (vote == 0 || vote > 0x3fff) {
+		tell("cpufreq: vayu: ddr: vote %u is not in 1..0x3fff, not voting\n", vote);
+		return;
+	}
+	if (dry) {
+		tell("cpufreq: vayu: ddr: read-only: would vote %u on MC0/SH0 + ACV 0x8\n", vote);
+		return;
+	}
+	address[0] = mc0;
+	address[1] = sh0;
+	address[2] = acv;
+	data[0] = BCM_VOTE(vote, vote);
+	data[1] = BCM_VOTE(vote, vote);
+	data[2] = BCM_VOTE(0, BCM_ACV_APPS);
+	tcs = ml_io_map(VAYU_RSC_TCS_PHYS, VAYU_RSC_TCS_SIZE);   /* (the mapping may sleep: not under the lock) */
+	if (tcs == 0) {
+		tell("cpufreq: vayu: ddr: cannot map the RSC\n");
+		return;
+	}
+	held = vayu_rsc_tcs_lock("cpufreq");    /* (vayu_pas.c: THE one lock of TCS 0) */
+	if (!held && vayu_rsc_tcs_gave_up()) {
+		tell("cpufreq: vayu: ddr: TCS 0 was not taken: not voting\n");
+		return;
+	}
+	done = rpmh_vote(tcs, address, data, 3, status);
+	if (held) {
+		vayu_rsc_tcs_unlock();
+	}
+	tell("cpufreq: vayu: ddr: bandwidth vote %u on MC0/SH0 + ACV 0x8: %s\n", vote, done ? "done" : "NO ANSWER");
+	tell("cpufreq: vayu: ddr: CMD_STATUS %#x %#x %#x\n", status[0], status[1], status[2]);
+}
+
+/*
+ * vayu_thermal (default 1 with cpufreq=1 cpufreq_vayu=1; vayu_thermal=0: off): the temperature,
+ * read only, and a throttle for the rows raised above. Every 2 s:
+ *   TSENS  two controllers (vayu.dtb tsens@c222000 / tsens@c223000, "qcom,tsens24xx": TM at
+ *          0x0c263000 and 0x0c265000, SROT at 0x0c222000 and 0x0c223000). Per sensor n, TM +
+ *          0xa0 + 4n: bits [11:0] the last temperature, signed, in tenths of a degree; bit 21 valid.
+ *          SROT + 0x04 bits [18:3] which sensors are enabled (mainline tsens-v2.c:15,44,90-92,128-129;
+ *          the deci-degree format: tsens.c tsens_hw_to_mC). Sensor names: mainline sm8150.dtsi
+ *          thermal-zones (tsens0: 0 aoss0, 1-4 cpu0-3, 5/6 cluster0/1, 7-10 cpu4-7 top, 11-14 cpu4-7
+ *          bottom, 15 gpu top; tsens1: 0 aoss1, 1 wlan, 2 video, 3 mem, 4 q6-hvx, 5 camera, 6 compute,
+ *          7 modem, 8 npu, 9/10 modem vec/scl, 11 gpu bottom).
+ *   PMIC   the temperature alarm at 0x2400 of the PM8150 (slave 0), PM8150B (2) and PM8150L (4)
+ *          (vayu.dtb qcom,temp-alarm@2400, "qcom,spmi-temp-alarm"), through hakios_spmi_peek()
+ *          (buttons=1): TYPE 0x04 = 0x09, SUBTYPE 0x05 (0x08 gen1, 0x09 gen2), STATUS 0x08 -- gen1
+ *          the stage in [1:0], gen2 a state in [6:4] mapped {0,1,1,2,2,3,3,3} (mainline
+ *          qcom-spmi-temp-alarm.c:23-43,153). Stage 1 is 90..105 C on the PMIC's die.
+ * The throttle: level 0 = the top rows raised above; at vayu_thermal_hot (default 85 C, the
+ * hottest valid TSENS sensor) level 1 = a ~3/4 row per raised group; at hot + 10 C, or any PMIC
+ * stage >= 1, level 2 = the slowest row and L3 back to the firmware's row. One level down only
+ * below the level's own threshold minus 10 C. No valid sensor at all: level 1 (not the top rows
+ * blind). Only groups this driver raised are ever written (none with cpufreq_dry=1). Changes go to
+ * the loader log at once, a summary every 60 s.
+ */
+#define TSENS_CONTROLLERS       2
+#define TSENS_SENSORS           16
+#define TSENS_TM_STATUS(n)      (0x0a0 + 4 * (n))
+#define TSENS_SROT_CTRL         0x004
+#define TSENS_VALID             (1u << 21)
+#define THERMAL_POLL_MS         2000
+
+static const uint32_t tsens_tm_phys[TSENS_CONTROLLERS] = { 0x0c263000, 0x0c265000 };
+static const uint32_t tsens_srot_phys[TSENS_CONTROLLERS] = { 0x0c222000, 0x0c223000 };
+static const char *const tsens_name[TSENS_CONTROLLERS][TSENS_SENSORS] = {
+	{ "aoss0", "cpu0", "cpu1", "cpu2", "cpu3", "cluster0", "cluster1", "cpu4-top", "cpu5-top", "cpu6-top",
+	  "cpu7-top", "cpu4-bottom", "cpu5-bottom", "cpu6-bottom", "cpu7-bottom", "gpu-top" },
+	{ "aoss1", "wlan", "video", "mem", "q6-hvx", "camera", "compute", "modem", "npu", "modem-vec", "modem-scl",
+	  "gpu-bottom", "?", "?", "?", "?" },
+};
+static const uint16_t pmic_alarm_id[3] = { 0x024, 0x224, 0x424 };      /* slave << 8 | peripheral 0x24 */
+static const char *const pmic_name[3] = { "PM8150", "PM8150B", "PM8150L" };
+
+static struct {
+	vm_offset_t tm[TSENS_CONTROLLERS];
+	uint32_t enabled[TSENS_CONTROLLERS];    /* sensor mask from SROT */
+	int hot;                                /* deci-C */
+	uint32_t level;                         /* what the temperature asks for */
+	uint32_t applied;                       /* signature of what is written (see applied_signature()) */
+	bool sensors;                           /* vayu_thermal: the TSENS/PMIC side is on */
+	bool sdp_hold;                          /* charging from a PC port (SDP, 500 mA) with the battery low: level 2 */
+	uint32_t sdp_on, sdp_below;             /* vayu_sdp_slow (default 1), vayu_sdp_below (default 50 %) */
+	volatile bool stopped;                  /* set by vayu_cpufreq_quiesce(): no more writes */
+} thermal;
+
+/*
+ * cpufreq_gov=1 (default 0: nothing changes): a load governor on the rows the throttle already
+ * steps through. Every cpufreq_gov_ms (default 100, 20..1000) the idle time of every core of ours
+ * (ml_cpu_idle_time(), as hakios.cpufreq.c's cpuload does) is read, and each OSM group takes
+ *   level 0  the top row, while the group's cores were 50 % busy or more;
+ *   level 1  the ~3/4 row, between 15 and 50 %;
+ *   level 2  the slowest row, under 15 % -- after three samples in a row (300 ms), so that the
+ *            bursts of the framebuffer's copy and of a gesture do not throw it down and up again.
+ * A busier group goes back up at once. The governor only ever asks for a slower row than the
+ * temperature/SDP level does: thermal_apply() takes the higher of the two. It writes only groups
+ * the driver raised, and nothing after vayu_cpufreq_quiesce().
+ */
+#define GOVERNOR_BUSY_TOP       60      /* per cent of the cores' time, per group */
+#define GOVERNOR_BUSY_MID       18
+#define GOVERNOR_QUIET_SAMPLES  5
+
+static struct {
+	bool on;
+	uint32_t every_ms;
+	uint32_t level[OSM_DOMAINS];            /* 0 top, 1 the ~3/4 row, 2 the slowest row */
+	uint32_t quiet[OSM_DOMAINS];            /* samples in a row that ask for a slower level */
+	uint64_t idle_before[MAX_CPUS];
+	uint64_t then;
+	uint64_t wake_until;                    /* mach_absolute_time deadline for wake boost */
+	bool touch_boost;                       /* touched within 800ms: keep efficiency/big >= level 1 */
+} governor;
+
+/* The row the group should be at: the slower (higher) of the temperature's and the load's. */
+extern volatile bool hakios_display_is_off;
+static int vayu_performance_mode = 1;
+static int
+vayu_performance_sysctl SYSCTL_HANDLER_ARGS
+{
+ int value = os_atomic_load(&vayu_performance_mode, relaxed);
+ int error = sysctl_handle_int(oidp, &value, 0, req);
+ if (error || req->newptr == USER_ADDR_NULL) return error;
+ if (value < 0 || value > 2) return EINVAL;
+ os_atomic_store(&vayu_performance_mode, value, relaxed);
+ tell("vayu performance: mode=%d (0=eco 1=balanced 2=maximum)\n", value);
+ return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_performance, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+ 0, 0, vayu_performance_sysctl, "I", "Vayu policy: 0 eco, 1 balanced, 2 performance");
+static int
+vayu_thermal_target_sysctl SYSCTL_HANDLER_ARGS
+{
+ int value = os_atomic_load(&thermal.hot, relaxed) / 10;
+ int error = sysctl_handle_int(oidp, &value, 0, req);
+ if (error || req->newptr == USER_ADDR_NULL) return error;
+ if (value < 55 || value > 75) return EINVAL;
+ os_atomic_store(&thermal.hot, value * 10, relaxed);
+ tell("thermal: vayu: custom target=%d C; hard throttle=%d C\n", value, value + 15);
+ return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_thermal_target, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+ 0, 0, vayu_thermal_target_sysctl, "I", "First thermal throttle, 55..70 C; hard throttle stays 75 C");
+int vayu_performance_get_mode(void) { return os_atomic_load(&vayu_performance_mode, relaxed); }
+uint32_t vayu_performance_thermal_level(void) { return os_atomic_load(&thermal.level, relaxed); }
+
+extern uint64_t hakios_touch_idle_abs(void);
+static bool vayu_ui_boost(void)
+{
+ uint64_t limit;
+ nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &limit);
+ return hakios_touch_idle_abs() <= limit;
+}
+
+static uint32_t
+effective_level(uint32_t domain)
+{
+	uint32_t level = thermal.level;
+
+	if (hakios_display_is_off) {
+		if (governor.wake_until != 0 && mach_absolute_time() < governor.wake_until &&
+		    thermal.level < 2 && !thermal.sdp_hold) {
+			return thermal.level;
+		}
+		return 2;
+	}
+	if (thermal.sdp_hold) {
+		level = 2;
+	}
+	int mode = vayu_performance_get_mode();
+	if (mode == 0) {
+		level = governor.level[domain] > level ? governor.level[domain] : level;
+		return level < 1 ? 1 : level;
+	}
+	if (mode == 2) return vayu_ui_boost() ? level :
+	    (governor.level[domain] > level ? governor.level[domain] : level);
+	/* Screen ON balanced policy: cap Gold/Prime at level 1 (1804 / 2131 MHz) to avoid high-voltage
+	 * 2.42 / 2.96 GHz heat spikes, while idle parks Gold on idle_row (~1.17 GHz) and Prime on 825 MHz.
+	 * During touch_boost (800 ms), keep Silver at 1785 MHz, Gold at 1804 MHz, and Prime at 2131 MHz. */
+	uint32_t gov_level = governor.level[domain];
+	if (domain >= 1 && gov_level == 0) {
+		gov_level = 1;
+	}
+	level = gov_level > level ? gov_level : level;
+	if (governor.touch_boost && !thermal.sdp_hold) {
+		if (domain == 0 && thermal.level == 0) {
+			level = 0;
+		} else if (domain == 1 && level == 2 && thermal.level < 2) {
+			level = 1;
+		} else if (domain == 2 && level == 2 && thermal.level == 0) {
+			level = 1;
+		}
+	}
+	if (domain == 0 && level == 2 && thermal.level < 2 && !thermal.sdp_hold) {
+		level = 1;
+	}
+	return level;
+}
+
+static uint32_t
+applied_row_for(uint32_t domain, uint32_t level, uint32_t *khz_out)
+{
+	/* Keep Silver/Gold on efficient idle_row (~940 / ~1056 MHz) when screen is on so framebuffer
+	 * copy threads never stall for 25 ms on 300 MHz, while Prime parks at its lowest 825 MHz. */
+	if (level == 2 && !hakios_display_is_off && thermal.level < 2 &&
+	    !thermal.sdp_hold && vayu_performance_get_mode() != 0 && domain < 2) {
+		*khz_out = raised[domain].idle_khz;
+		return raised[domain].idle_row;
+	}
+	*khz_out = raised[domain].khz[level];
+	return raised[domain].row[level];
+}
+
+/* What thermal_apply() would write now: 0 is never a valid signature. */
+static uint32_t
+applied_signature(void)
+{
+	uint32_t signature = (thermal.level + 1) * 4 + (thermal.sdp_hold ? 2 : 0) +
+	    (hakios_display_is_off ? 1 : 0);
+
+	signature = signature * 2 + (governor.touch_boost ? 1 : 0);
+	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
+		signature = signature * 4 + governor.level[domain];
+	}
+	signature = signature * 3 + vayu_performance_get_mode();
+	signature = signature * 2 + (hakios_display_is_off ? 1 : 0);
+	return signature;
 }
 
 static void
-ddr_raise(void)
+governor_sample(void)
 {
-	uint32_t vote = 0x3fff;
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint64_t now = mach_absolute_time();
+	uint64_t boost_limit;
+	uint32_t busy[OSM_DOMAINS] = { 0 }, max_busy[OSM_DOMAINS] = { 0 }, cores[OSM_DOMAINS] = { 0 };
 
-	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
-	ddr_mc0 = cmd_db_address("MC0");
-	ddr_sh0 = cmd_db_address("SH0");
-	ddr_acv = cmd_db_address("ACV");
-	if (ddr_mc0 == 0) ddr_mc0 = 0x50000;
-	if (ddr_sh0 == 0) ddr_sh0 = 0x5003c;
-	if (ddr_acv == 0) ddr_acv = 0x5000c;
-	if (ddr_mc0 == 0 || ddr_sh0 == 0 || ddr_acv == 0 || vote == 0 || vote > 0x3fff) {
-		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
+	nanoseconds_to_absolutetime(900ULL * NSEC_PER_MSEC, &boost_limit);
+	governor.touch_boost = (hakios_touch_idle_abs() <= boost_limit) ||
+	    (governor.wake_until != 0 && now < governor.wake_until);
+
+	if (governor.then == 0) {
+		/* the first sample only takes the counters: there is no interval to divide by yet */
+		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+			uint64_t idle = 0;
+
+			if (ml_cpu_idle_time((int)i, &idle)) {
+				governor.idle_before[i] = idle;
+			}
+		}
+		governor.then = now;
 		return;
 	}
-	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	ddr_voted = ddr_vote(vote);
-	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		uint64_t idle = 0, idle_then, delta = now - governor.then;
+		uint32_t domain;
+
+		if (!ml_cpu_idle_time((int)i, &idle)) {
+			continue;
+		}
+		idle_then = governor.idle_before[i];
+		governor.idle_before[i] = idle;
+		if (idle < idle_then || delta == 0) {
+			continue;
+		}
+		domain = domain_of(topology->cpus[i].phys_id);
+		if (domain >= OSM_DOMAINS) {
+			continue;
+		}
+		cores[domain]++;
+		if (delta > idle - idle_then) {
+			uint32_t cp = (uint32_t)(100 * (delta - (idle - idle_then)) / delta);
+			busy[domain] += cp;
+			if (cp > max_busy[domain]) {
+				max_busy[domain] = cp;
+			}
+		}
+	}
+	governor.then = now;
+	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
+		uint32_t percent = cores[domain] != 0 ? busy[domain] / cores[domain] : 0;
+		bool want_top = (max_busy[domain] >= GOVERNOR_BUSY_TOP) || (domain == 1 && percent >= 55);
+		uint32_t want = want_top ? 0 :
+		    (percent >= GOVERNOR_BUSY_MID || max_busy[domain] >= 35) ? 1 : 2;
+		uint32_t level = governor.level[domain];
+
+		if (want < level) {
+			governor.level[domain] = want;          /* busier: at once */
+			governor.quiet[domain] = 0;
+		} else if (want > level) {
+			if (++governor.quiet[domain] >= GOVERNOR_QUIET_SAMPLES) {
+				governor.level[domain] = want;  /* quieter for a while: down */
+				governor.quiet[domain] = 0;
+			}
+		} else {
+			governor.quiet[domain] = 0;
+		}
+	}
 }
 
-/* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */
-void vayu_ddr_quiesce(void);
-
-void
-vayu_ddr_quiesce(void)
+/* The hottest valid sensor, in tenths of a degree; false if none is valid. */
+static bool
+tsens_hottest(int *temp, uint32_t *which, uint32_t *valid)
 {
-	uint32_t address[2] = { ddr_mc0, ddr_sh0 };
-	uint32_t rest = DDR_REST, data[2];
-	bool done;
+	bool any = false;
 
-	if (!ddr_voted) {
+	*valid = 0;
+	for (uint32_t c = 0; c < TSENS_CONTROLLERS; c++) {
+		for (uint32_t n = 0; n < TSENS_SENSORS; n++) {
+			uint32_t status;
+			int t;
+
+			if (!(thermal.enabled[c] & (1u << n))) {
+				continue;
+			}
+			status = *(volatile uint32_t *)(thermal.tm[c] + TSENS_TM_STATUS(n));
+			t = (int)((status & 0xfff) ^ 0x800) - 0x800;
+			if (!(status & TSENS_VALID) || t < -400 || t > 1500) {
+				continue;
+			}
+			(*valid)++;
+			if (!any || t > *temp) {
+				*temp = t;
+				*which = c << 8 | n;
+				any = true;
+			}
+		}
+	}
+	return any;
+}
+
+/* The highest stage of the three PMIC alarms; -1 where one cannot be read (the arbiter not mapped yet). */
+static int
+pmic_stage(int stage[3])
+{
+	static const uint8_t gen2_map[8] = { 0, 1, 1, 2, 2, 3, 3, 3 };
+	int most = -1;
+
+	for (int i = 0; i < 3; i++) {
+		uint8_t type, subtype, status;
+
+		stage[i] = -1;
+		if (!hakios_spmi_peek(pmic_alarm_id[i], 0x04, &type) || !hakios_spmi_peek(pmic_alarm_id[i], 0x05, &subtype) ||
+		    !hakios_spmi_peek(pmic_alarm_id[i], 0x08, &status) || type != 0x09) {
+			continue;
+		}
+		if (subtype == 0x08) {
+			stage[i] = status & 0x3;
+		} else if (subtype == 0x09) {
+			stage[i] = gen2_map[(status >> 4) & 0x7];
+		} else {
+			continue;
+		}
+		if (stage[i] > most) {
+			most = stage[i];
+		}
+	}
+	return most;
+}
+
+static uint32_t last_applied_row[OSM_DOMAINS] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+static uint32_t last_applied_l3 = UINT32_MAX;
+
+static void
+thermal_apply(bool verbose)
+{
+	bool any_wrote = false;
+
+	for (uint32_t domain = 0; domain < OSM_DOMAINS && !thermal.stopped; domain++) {
+		uint32_t row, level, khz;
+
+		if (!raised[domain].wrote) {
+			continue;
+		}
+		level = effective_level(domain);
+		row = applied_row_for(domain, level, &khz);
+		if (row == last_applied_row[domain]) {
+			continue;
+		}
+		last_applied_row[domain] = row;
+		*(volatile uint32_t *)(raised[domain].base + OSM_PERF_STATE) = row;
+		if (raised[domain].per_core) {
+			for (uint32_t core = 1; core < osm_cores[domain]; core++) {
+				*(volatile uint32_t *)(raised[domain].base + OSM_PERF_STATE + 4 * core) = row;
+			}
+		}
+		any_wrote = true;
+		if (verbose) {
+			tell("thermal: vayu: group %u -> row %u, %u MHz (level %u%s)\n", domain, row,
+			    khz / 1000, level, row == raised[domain].idle_row ? ", idle" : "");
+		}
+	}
+	if (l3_raised.wrote && !thermal.stopped) {
+		uint32_t level = 2, any = 0, row;
+
+		/* L3 is shared: it follows the busiest group (the lowest level), and only all-idle drops it */
+		for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
+			uint32_t use;
+
+			if (!raised[domain].wrote) {
+				continue;
+			}
+			use = effective_level(domain);
+			if (use < level) {
+				level = use;
+			}
+			any = 1;
+		}
+		if (!any) {
+			level = thermal.level;
+		}
+		if (hakios_display_is_off &&
+		    !(governor.wake_until != 0 && mach_absolute_time() < governor.wake_until)) {
+			row = l3_raised.low;
+		} else if (thermal.level >= 2 || thermal.sdp_hold) {
+			row = l3_raised.low;
+		} else if (level == 0 || (governor.touch_boost && level == 1)) {
+			row = l3_raised.top;
+		} else if (level == 1) {
+			row = l3_raised.was;
+		} else {
+			row = l3_raised.idle;
+		}
+		if (row != last_applied_l3) {
+			last_applied_l3 = row;
+			*(volatile uint32_t *)(l3_raised.base + OSM_PERF_STATE) = row;
+			any_wrote = true;
+			if (verbose) {
+				tell("thermal: vayu: L3 -> row %u\n", row);
+			}
+		}
+	}
+	if (any_wrote) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+}
+
+/*
+ * The SDP hold (maintainers, 2026-10-25: a PC's USB port gives 500 mA, the top rows draw ~800 mA more than that and
+ * the battery fell from 31 % to 18 % in a night). Read only, through hakios_spmi_peek() (buttons=1), the PM8150B's:
+ * USBIN_INT_RT_STS 0x1310 bit 4 = a cable is in, APSD_RESULT_STATUS 0x1308 bit 0 = SDP (vendor smb5-reg.h:218-227,
+ * 239), the monotonic SOC 0x4009 and its shadow 0x400a, percent = raw x 100 / 255 (hakios.battery.c). Held -- the
+ * slowest rows (level 2) -- while plugged into an SDP with the battery under vayu_sdp_below %; let go at 5 % more,
+ * or when the cable comes out or the port is not an SDP. vayu_sdp_slow=0: never.
+ */
+static void
+sdp_check(void)
+{
+	uint8_t usbin, apsd, soc[2];
+	bool plugged, sdp, held = thermal.sdp_hold;
+	uint32_t percent;
+
+	if (!thermal.sdp_on || !hakios_spmi_peek(0x213, 0x10, &usbin) || !hakios_spmi_peek(0x213, 0x08, &apsd) ||
+	    !hakios_spmi_peek(0x240, 0x09, &soc[0]) || !hakios_spmi_peek(0x240, 0x0a, &soc[1]) || soc[0] != soc[1]) {
+		return;                                 /* (not read this time: as it was) */
+	}
+	plugged = (usbin & 0x10) != 0;
+	sdp = (apsd & 0x01) != 0;
+	percent = (soc[0] * 100u + 127) / 255;
+	if (!held && plugged && sdp && percent < thermal.sdp_below) {
+		thermal.sdp_hold = true;
+	} else if (held && (!plugged || !sdp || percent >= thermal.sdp_below + 5)) {
+		thermal.sdp_hold = false;
+	}
+	if (thermal.sdp_hold != held) {
+		tell("thermal: vayu: SDP hold %s (cable %s, APSD %#x%s, battery %u %%; below %u %% holds)\n", thermal.sdp_hold ? "ON: the "
+		    "slowest rows while a 500 mA PC port charges" : "off", plugged ? "in" : "out", apsd, sdp ? " = SDP" : "", percent,
+		    thermal.sdp_below);
+	}
+}
+
+static void
+thermal_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	uint32_t polls = 0, which = 0, valid = 0;
+	uint32_t interval = governor.on ? governor.every_ms : THERMAL_POLL_MS;
+	uint32_t thermal_every = (THERMAL_POLL_MS + interval - 1) / interval;
+	uint32_t summary_every = (60000 + interval - 1) / interval;
+	int last_pmic = -2;
+
+	if (thermal_every == 0) {
+		thermal_every = 1;
+	}
+	if (summary_every == 0) {
+		summary_every = 1;
+	}
+	for (;;) {
+		if (thermal.stopped) {
+			return;
+		}
+		bool display_off = hakios_display_is_off;
+
+		if (governor.on && !display_off) {
+			governor_sample();
+		}
+		if (thermal.sensors && polls % thermal_every == 0) {
+			int temp = 0, stage[3], pmic, threshold;
+			bool have = tsens_hottest(&temp, &which, &valid);
+			uint32_t want = thermal.level;
+
+			pmic = pmic_stage(stage);
+			if (!have) {
+				want = 1;
+			} else {
+				if (temp >= thermal.hot + 150) {
+					want = 2;
+				} else if (temp >= thermal.hot && want < 1) {
+					want = 1;
+				}
+				threshold = want == 2 ? (thermal.hot + 150) : thermal.hot;
+				if (want > 0 && want == thermal.level && temp < threshold - 60) {
+					want--;
+				}
+			}
+			if (pmic >= 1) {
+				want = 2;
+			}
+			if (pmic != last_pmic) {
+				tell("thermal: vayu: PMIC alarm stages %s %d, %s %d, %s %d (-1: not read)\n", pmic_name[0], stage[0],
+				    pmic_name[1], stage[1], pmic_name[2], stage[2]);
+				last_pmic = pmic;
+			}
+			if (want != thermal.level) {
+				if (have) {
+					tell("thermal: vayu: hottest %s (tsens%u s%u) %d.%d C, PMIC stage %d: level %u -> %u\n",
+					    tsens_name[which >> 8][which & 0xff], which >> 8, which & 0xff, temp / 10,
+					    (temp < 0 ? -temp : temp) % 10, pmic, thermal.level, want);
+				} else {
+					tell("thermal: vayu: no valid TSENS sensor, PMIC stage %d: level %u -> %u\n", pmic,
+					    thermal.level, want);
+				}
+				thermal.level = want;
+			} else if (polls % summary_every == 0) {
+				if (have) {
+					tell("thermal: vayu: hottest %s (tsens%u s%u) %d.%d C of %u valid, PMIC stage %d, level %u\n",
+					    tsens_name[which >> 8][which & 0xff], which >> 8, which & 0xff, temp / 10,
+					    (temp < 0 ? -temp : temp) % 10, valid, pmic, thermal.level);
+				} else {
+					tell("thermal: vayu: no valid TSENS sensor, PMIC stage %d, level %u\n", pmic, thermal.level);
+				}
+			}
+			sdp_check();
+		}
+		{
+			uint32_t signature = applied_signature();
+			static uint32_t last_therm_sig = UINT32_MAX;
+			uint32_t therm_sig = (thermal.level << 1) | (thermal.sdp_hold ? 1u : 0u);
+
+			if (signature != thermal.applied) {
+				bool verbose = (therm_sig != last_therm_sig);
+				if (verbose) {
+					last_therm_sig = therm_sig;
+					tell("thermal: vayu: rows: temperature level %u, SDP hold %s, governor %u/%u/%u\n",
+					    thermal.level, thermal.sdp_hold ? "on" : "off",
+					    governor.level[0], governor.level[1], governor.level[2]);
+				}
+				thermal.applied = signature;
+				thermal_apply(verbose);
+			}
+		}
+		polls++;
+		if (display_off) {
+			for (int i = 0; i < 4 && hakios_display_is_off; i++) {
+				delay_for_interval(250, NSEC_PER_MSEC);
+			}
+		} else {
+			delay_for_interval(interval, NSEC_PER_MSEC);
+		}
+	}
+}
+
+static void
+vayu_thermal_init(void)
+{
+	uint32_t on = 1, hot = 68, gov = 0, every = 40;
+	thread_t thread;
+
+	PE_parse_boot_argn("vayu_thermal", &on, sizeof(on));
+	PE_parse_boot_argn("vayu_thermal_hot", &hot, sizeof(hot));
+	PE_parse_boot_argn("cpufreq_gov", &gov, sizeof(gov));
+	PE_parse_boot_argn("cpufreq_gov_ms", &every, sizeof(every));
+	governor.on = gov != 0;
+	governor.every_ms = every < 20 ? 20 : every > 1000 ? 1000 : every;
+	if (governor.on) {
+		tell("cpufreq: vayu: governor on: a sample every %u ms; rows 0 (top) / 1 (~3/4) / 2 (slowest)\n",
+		    governor.every_ms);
+	}
+	thermal.sdp_on = 0;
+	thermal.sdp_below = 50;
+	PE_parse_boot_argn("vayu_sdp_slow", &thermal.sdp_on, sizeof(thermal.sdp_on));
+	PE_parse_boot_argn("vayu_sdp_below", &thermal.sdp_below, sizeof(thermal.sdp_below));
+	thermal.sdp_below = thermal.sdp_below > 95 ? 95 : thermal.sdp_below;
+	if (on == 0 && !governor.on) {
+		tell("thermal: vayu: off (vayu_thermal=0)\n");
 		return;
 	}
-	ddr_voted = false;
-	PE_parse_boot_argn("ddr_rest", &rest, sizeof(rest));
-	rest = MIN(rest, 0x3fff);
-	data[0] = data[1] = rest != 0 ? BCM_VOTE(rest, rest) : BCM_COMMIT;     /* 0: no request */
-	done = ddr_rpmh_write(address, data, 2);
-	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
+	thermal.sensors = on != 0;
+	if (!thermal.sensors) {
+		tell("thermal: vayu: off (vayu_thermal=0); the governor still runs\n");
+		goto start;
+	}
+	thermal.hot = (int)(hot < 40 ? 40 : hot > 110 ? 110 : hot) * 10;
+	for (uint32_t c = 0; c < TSENS_CONTROLLERS; c++) {
+		vm_offset_t srot = ml_io_map(tsens_srot_phys[c], 0x1000);
+		uint32_t ctrl = *(volatile uint32_t *)(srot + TSENS_SROT_CTRL);
+
+		thermal.tm[c] = ml_io_map(tsens_tm_phys[c], 0x1000);
+		thermal.enabled[c] = (ctrl >> 3) & 0xffff;
+		tell("thermal: vayu: tsens%u SROT ctrl 0x%08x (%s, sensors 0x%04x)\n", c, ctrl, (ctrl & 1) ? "enabled" : "NOT enabled",
+		    thermal.enabled[c]);
+		if (!(ctrl & 1)) {
+			thermal.enabled[c] = 0;
+		}
+		for (uint32_t n = 0; n < TSENS_SENSORS; n++) {
+			uint32_t status = *(volatile uint32_t *)(thermal.tm[c] + TSENS_TM_STATUS(n));
+			int t = (int)((status & 0xfff) ^ 0x800) - 0x800;
+
+			if (thermal.enabled[c] & (1u << n)) {
+				tell("thermal: vayu:   tsens%u s%-2u %-12s %d.%d C%s\n", c, n, tsens_name[c][n], t / 10, (t < 0 ? -t : t) % 10,
+				    (status & TSENS_VALID) ? "" : " (not valid)");
+			}
+		}
+	}
+	tell("thermal: vayu: throttle at %d C (level 1), %d C (level 2), each 6 C lower to step back; poll %u ms\n",
+	    thermal.hot / 10, (thermal.hot + 150) / 10, governor.on ? governor.every_ms : THERMAL_POLL_MS);
+	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
+		if (raised[domain].wrote) {
+			tell("thermal: vayu: group %u levels: row %u %u MHz / row %u %u MHz / idle row %u %u MHz / row %u %u MHz\n", domain,
+			    raised[domain].row[0], raised[domain].khz[0] / 1000, raised[domain].row[1], raised[domain].khz[1] / 1000,
+			    raised[domain].idle_row, raised[domain].idle_khz / 1000,
+			    raised[domain].row[2], raised[domain].khz[2] / 1000);
+		}
+	}
+start:
+	thermal.applied = applied_signature();          /* (the rows are where the boot left them: no write yet) */
+	if (kernel_thread_start(thermal_thread, NULL, &thread) != KERN_SUCCESS) {
+		tell("thermal: vayu: cannot start the thread\n");
+		return;
+	}
+	thread_deallocate(thread);
 }
 
-void
-redwood_ddr_quiesce(void)
+static bool
+cpufreq_wanted(void)
 {
-	vayu_ddr_quiesce();
+	uint32_t on = 0, vayu = 0;
+
+	return PE_parse_boot_argn("cpufreq", &on, sizeof(on)) && on != 0 &&
+	       PE_parse_boot_argn("cpufreq_vayu", &vayu, sizeof(vayu)) && vayu != 0;
 }
 
 void
 vayu_cpufreq_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t enabled = 0, cores[OSM_DOMAINS] = { 0 }, before, here;
+	uint32_t cores[OSM_DOMAINS] = { 0 }, dry = 0, force = 0, turbo = 0, l3 = 1, ddr = 0, here, before;
 
-	load_start();
-	enabled = 2;
-	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
-	if (enabled == 1) {
-		ddr_look();
-		ddr_slots();
-	} else if (enabled == 2) {
-		/*
-		 * The memory's bandwidth is not the cores' clock: this vote used to be taken only with
-		 * cpufreq=1, so a kernel that left the processor's clocks alone also left the memory on
-		 * the firmware's middling vote (12.4 GB/s instead of 14.8 for all cores together, and
-		 * 28% of frames over 16.7 ms instead of 34-36% with it).
-		 */
-		ddr_raise();
-	}
-	enabled = 0;
-	if (!PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled)) || !enabled) {
+	if (!cpufreq_wanted()) {
 		return;
+	}
+	uint32_t policy = 1;
+	if (PE_parse_boot_argn("vayu_performance", &policy, sizeof(policy)) && policy <= 2) {
+		os_atomic_store(&vayu_performance_mode, (int)policy, relaxed);
+		tell("vayu performance: boot mode=%u (0=eco 1=balanced 2=maximum)\n", policy);
+	}
+	PE_parse_boot_argn("cpufreq_dry", &dry, sizeof(dry));
+	PE_parse_boot_argn("cpufreq_force", &force, sizeof(force));
+	PE_parse_boot_argn("cpufreq_turbo", &turbo, sizeof(turbo));
+	PE_parse_boot_argn("cpufreq_l3", &l3, sizeof(l3));
+	if (!PE_parse_boot_argn("vayu_ddr", &ddr, sizeof(ddr))) {
+		uint32_t ddr_generic = 0;
+		if (PE_parse_boot_argn("ddr", &ddr_generic, sizeof(ddr_generic)) && ddr_generic >= 2) {
+			ddr = 1;
+		}
 	}
 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
 		cores[domain_of(topology->cpus[i].phys_id)]++;
@@ -633,19 +1248,71 @@ vayu_cpufreq_init(void)
 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 	before = loop_speed();
+	tell("cpufreq: vayu: %u of our cores in group 0, %u in group 1, %u in group 2%s\n", cores[0], cores[1], cores[2],
+	    dry ? "; read-only (cpufreq_dry=1)" : "");
 	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
 		if (cores[domain] != 0) {
-			raise_domain(domain, cores[domain]);
+			raise_domain(domain, cores[domain], dry != 0, force != 0, turbo != 0);
 		}
 	}
-	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
-	if (PE_parse_boot_argn("membench", &enabled, sizeof(enabled)) && enabled == 1) {
-		memory_bench();
-	} else if (enabled == 2) {
-		thread_t thread;
+	if (l3 != 0) {
+		raise_l3(dry != 0);
+	}
+	if (ddr != 0) {
+		vote_bandwidth(dry != 0);
+	}
+	if (!dry) {
+		tell("cpufreq: vayu: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+	}
+	vayu_thermal_init();
+}
 
-		if (kernel_thread_start(bench_all, NULL, &thread) == KERN_SUCCESS) {
-			thread_deallocate(thread);
+/*
+ * On the way back to the loader (osfmk/arm64/loader_return.c, whatever the reason): the row the
+ * firmware had left, so that the loader and the next boot do not run at the top row for nothing.
+ * (The registers are volatile; a reset gives the firmware's own state back anyway.)
+ *
+ * The memory bandwidth vote is not taken back here: the firmware's own vote cannot be read back,
+ * and a maximum vote is only power.
+ */
+void
+vayu_cpufreq_wake_boost(void)
+{
+	uint64_t boost_abs = 0;
+
+	if (thermal.stopped || !governor.on) {
+		return;
+	}
+	nanoseconds_to_absolutetime(800ULL * NSEC_PER_MSEC, &boost_abs);
+	governor.wake_until = mach_absolute_time() + boost_abs;
+	governor.touch_boost = true;
+	for (uint32_t d = 0; d < OSM_DOMAINS; d++) {
+		governor.level[d] = 0;
+		governor.quiet[d] = 0;
+	}
+	thermal_apply(false);
+}
+
+void
+vayu_cpufreq_quiesce(void)
+{
+	thermal.stopped = true;
+	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
+		if (!raised[domain].wrote) {
+			continue;
 		}
+		raised[domain].wrote = false;
+		*(volatile uint32_t *)(raised[domain].base + OSM_PERF_STATE) = raised[domain].was;
+		if (raised[domain].per_core) {
+			for (uint32_t core = 1; core < osm_cores[domain]; core++) {
+				*(volatile uint32_t *)(raised[domain].base + OSM_PERF_STATE + 4 * core) = raised[domain].was;
+			}
+		}
+		tell("cpufreq: vayu: group %u back to row %u for the loader\n", domain, raised[domain].was);
+	}
+	if (l3_raised.wrote) {
+		l3_raised.wrote = false;
+		*(volatile uint32_t *)(l3_raised.base + OSM_PERF_STATE) = l3_raised.was;
+		tell("cpufreq: vayu: L3 back to row %u for the loader\n", l3_raised.was);
 	}
 }

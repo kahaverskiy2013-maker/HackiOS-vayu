@@ -1,9 +1,10 @@
 # A whitelist: the working tree also holds gigabytes of downloads, build output, logs, third-party
-# clones, files of iOS and the hackios-xnu-userland checkout (common/setup.sh), none of which belongs
-# in this repository. Nothing is tracked unless it is named here.
+# clones, files of iOS and extracted firmware/IPSW trees, none of which belongs in this repository.
+# Nothing is tracked unless it is named here.
 /*
 !/.gitignore
 !/README.md
+!/RELEASE-1.0.md
 !/LICENSE
 !/common/
 !/docs/
@@ -19,30 +20,41 @@
 !/uefi/
 !/prebuilt/
 !/wifi/
+!/userland/
 
 __pycache__/
 *~
 *.orig
 *.rej
 
-# hackios-xnu-userland's files share this working tree (common/setup.sh)
-/docs/air.md
-/docs/air-report.md
-/prebuilt/userland/
+# userland: keep source code, build scripts, and non-personal defaults; ignore Apple IPSW, builds, APFS, media
+/userland/*
+!/userland/build.sh
+!/userland/mkjobs.py
+!/userland/register_apps.sh
+!/userland/com.*.plist
+!/userland/rc*
+!/userland/libmini/
+!/userland/src/
+!/userland/var/
+!/userland/seed_media/
+/userland/seed_media/*
+!/userland/seed_media/ringtones/
+
+# tools & prebuilt exclusions
 /tools/apfs/
 /tools/air/
 /tools/mesa/
 /tools/metal/
 /tools/mk-mesa.sh
-/tools/mk-jb.sh
 /tools/jb-preinstall.py
 /tools/font_trim.py
 /tools/metallib.py
+/prebuilt/userland/
 
 /xnuloader/*
 !/xnuloader/build.sh
-!/xnuloader/efi.h
-!/xnuloader/identity.h
+!/xnuloader/*.h
 !/xnuloader/loader.c
 !/xnuloader/mkidentity.py
 !/xnuloader/mkpayload.py

@@ -897,6 +897,7 @@ struct kernel_live {
 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": what follows is there */
 	volatile uint64_t usb_take;     /* the kernel asks the loader to release its USB function */
 	volatile uint64_t usb_given;    /* the loader acknowledges the controller handover */
 };
@@ -985,6 +986,23 @@ static uint64_t running_slide;
 static int usb_poll_command(void);
 static int usb_restart(void);
 static int usb_controller_given;    /* the kernel has DWC3: no fastboot polling until it comes back */
+
+/* PC-injected touches: one page shared with bsd/dev/vayu_remote_touch.c. */
+#define LOADER_TOUCH_MAGIC      0x214843554f545844ULL
+#define LOADER_TOUCH_VERSION    1
+#define LOADER_TOUCH_SAMPLES    64
+struct loader_touch_sample { uint32_t type, finger, x, y; };
+struct loader_touch {
+	uint64_t magic;
+	uint32_t version, size;
+	uint32_t head, tail;
+	uint32_t poll_us, reserved;
+	struct loader_touch_sample ring[LOADER_TOUCH_SAMPLES];
+};
+static struct loader_touch touch_shared __attribute__((aligned(0x1000))) = {
+	.magic = LOADER_TOUCH_MAGIC, .version = LOADER_TOUCH_VERSION,
+	.size = sizeof(struct loader_touch), .poll_us = 8000,
+};
 
 /* The fastboot USB function: the same objects the command handler below uses, named here because
  * the run loop gives the controller to the kernel (see the handover branch there). */
@@ -1613,8 +1631,11 @@ static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at blo
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
+static int block_userdata_requested;    /* var_userdata=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
+static uint64_t block_write_first_lba = BLOCK_WRITE_FIRST;
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
+static uint64_t block_last_active;
 
 /* the bytes of a device path before its end node */
 static uint64_t
@@ -1910,6 +1931,9 @@ block_start(void)
 	uint64_t count;
 
 	static const efi_guid dp_guid = EFI_DEVICE_PATH_GUID;
+	int super_part = -1;
+	efi_block_io *super_bio = NULL;
+	uint64_t super_blocks = 0;
 	static struct {
 		efi_block_io *bio;
 		const efi_device_path *path;
@@ -1971,8 +1995,25 @@ block_start(void)
 				}
 			}
 		}
-		if (block_write_requested && block_is_darwin(info, bio, bp)) {
+		if (block_write_requested && block_userdata_requested && bp->unit == 0 && bp->block_size == 4096 &&
+		    !bio->media->read_only && bp->blocks >= (4ULL << 20) &&
+		    bp->name[0] == 'u' && bp->name[1] == 's' && bp->name[2] == 'e' && bp->name[3] == 'r' &&
+		    bp->name[4] == 'd' && bp->name[5] == 'a' && bp->name[6] == 't' && bp->name[7] == 'a' &&
+		    bp->name[8] == 0) {
 			block_write_part = (int)block_shared.parts;
+			block_write_first_lba = 0;
+			print("ufs: userdata (blocks 0..%d, %d GB): may be written this run\n", bp->blocks - 1,
+			    (bp->blocks * 4096ULL) >> 30);
+		} else if (block_write_requested && block_is_darwin(info, bio, bp)) {
+			block_write_part = (int)block_shared.parts;
+			block_write_first_lba = BLOCK_WRITE_FIRST;
+		}
+		if (bp->name[0] == 's' && bp->name[1] == 'u' && bp->name[2] == 'p' &&
+		    bp->name[3] == 'e' && bp->name[4] == 'r' && bp->name[5] == 0 &&
+		    bp->block_size == 4096 && !bio->media->read_only) {
+			super_part = (int)block_shared.parts;
+			super_bio = bio;
+			super_blocks = bp->blocks;
 		}
 		block_bios[block_shared.parts++] = bio;
 		if (block_probe_requested && bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
@@ -2018,9 +2059,33 @@ block_start(void)
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
 	 * over from the run before is read as this one's */
 	block_writes = block_writes_refused = block_write_bytes = 0;
+	if (block_write_requested && block_write_part < 0 && super_part >= 0 && super_bio != NULL &&
+	    super_blocks > 1310720ULL + 65536ULL) {
+		if (!EFI_ERROR(super_bio->read_blocks(super_bio, super_bio->media->media_id,
+		    1310720ULL, 4096, block_buffer))) {
+			const uint8_t *nx = block_buffer;
+			uint32_t bs = (uint32_t)nx[0x24] | ((uint32_t)nx[0x25] << 8) |
+			    ((uint32_t)nx[0x26] << 16) | ((uint32_t)nx[0x27] << 24);
+			uint64_t nx_blocks = 0;
+
+			for (int k = 0; k < 8; k++) {
+				nx_blocks |= (uint64_t)nx[0x28 + k] << (k * 8);
+			}
+			if (nx[0x20] == 'N' && nx[0x21] == 'X' && nx[0x22] == 'S' && nx[0x23] == 'B' && bs == 4096) {
+				uint64_t first = ((1310720ULL + nx_blocks + 4096ULL) + 4095ULL) & ~4095ULL;
+
+				if (super_blocks > first + 65536ULL) {
+					block_write_part = super_part;
+					block_write_first_lba = first;
+					print("ufs: super tail (blocks %d..%d): may be written this run\n",
+					    first, super_blocks - 1);
+				}
+			}
+		}
+	}
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
-		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_first = block_write_first_lba;
 	}
 	block_shared.magic = BLOCK_MAGIC;
 	block_shared.version = BLOCK_VERSION;
@@ -2128,6 +2193,7 @@ block_poll(void)
 	if (request == block_shared.answer.answered) {
 		return;
 	}
+	block_last_active = READ_SYSREG(CNTVCT_EL0);
 	part = block_shared.ask.part;
 	lba = block_shared.ask.lba;
 	count = block_shared.ask.count;
@@ -2147,7 +2213,7 @@ block_poll(void)
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
 		} else if (op == BLOCK_OP_WRITE) {
-			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
+			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < block_write_first_lba) {
 				/* not darwin, or not past what the build writes from the computer: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
@@ -2295,7 +2361,7 @@ static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
     uint64_t budget)
 {
-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t daif = 0, group1 = 0, cntkctl = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 	int usb_given = 0;
@@ -2354,11 +2420,16 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 * controller's shared half; UEFI's handlers had better not run on top of that for long).
 		 */
 		if (!watching_only && seconds_since(started) >= NOTE_SECONDS) {
+			uint64_t evctl;
+
 			watching_only = 1;
 			daif = READ_SYSREG(DAIF);
 			__asm__ volatile ("msr daifset, #0xf");
 			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
 			__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+			cntkctl = READ_SYSREG(CNTKCTL_EL1);
+			evctl = (cntkctl & ~(uint64_t)0xff) | (13ULL << 4) | (1ULL << 2); /* ~0.85 ms WFE event stream */
+			__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (evctl));
 		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -2406,31 +2477,37 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 
 			flush_dcache(take_at, take_at + 8);
 			if (live->usb_take != 0) {
-				if (!usb_rx_queued || !EFI_ERROR(USB->abort_xfer(USB_EP_OUT))) {
+				if (usb_rx_queued) {
+					(void)USB->abort_xfer(USB_EP_OUT);
 					usb_rx_queued = 0;
-					((volatile struct kernel_live *)live)->usb_given = 1;
-					clean_dcache((uint64_t)(uintptr_t)&live->usb_given,
-					    (uint64_t)(uintptr_t)&live->usb_given + 8);
-					usb_given = 1;
-					usb_controller_given = 1;
-					print("usb: the kernel took the controller; fastboot polling paused\n");
 				}
+				((volatile struct kernel_live *)live)->usb_given = 1;
+				clean_dcache((uint64_t)(uintptr_t)&live->usb_given,
+				    (uint64_t)(uintptr_t)&live->usb_given + 8);
+				usb_given = 1;
+				usb_controller_given = 1;
+				print("usb: the kernel took the controller; fastboot polling paused\n");
 			}
 		}
 		if (!usb_given) {
 			usb_poll_command();
 		}
 		if (block_enabled) {
-			/*
-			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
-			 * request waited 60-75 us on average before this core noticed it, more than a
-			 * 4 KB ReadBlocks takes (27 us). Same length of pause as below.
-			 */
-			for (int k = 0; k < 64; k++) {
-				block_poll();
-				for (volatile int i = 0; i < 300; i++) {
+			uint64_t now = READ_SYSREG(CNTVCT_EL0);
+			uint64_t idle_ticks = READ_SYSREG(CNTFRQ_EL0) / 200;     /* 5 ms burst window */
+
+			if (!watching_only || now - block_last_active < idle_ticks) {
+				for (int k = 0; k < 64; k++) {
+					block_poll();
+					for (volatile int i = 0; i < 300; i++) {
+					}
 				}
+			} else {
+				block_poll();
+				__asm__ volatile ("wfe" ::: "memory");
 			}
+		} else if (watching_only) {
+			__asm__ volatile ("wfe" ::: "memory");
 		} else {
 			for (volatile int i = 0; i < 20000; i++) {
 			}
@@ -2439,6 +2516,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	running_live = NULL;
 
 	if (watching_only) {
+		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (cntkctl));
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
 	}
@@ -3103,7 +3181,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
-	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
+	int more_cores = 0, battery_requested = 0, ufs_requested = 0, nvt_qup_requested = 0, nfc_pins_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/redwood_torch.c) */
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is iOS's (bsd/dev/redwood_camera.c) */
@@ -3113,6 +3191,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
+	block_userdata_requested = 0;
 	block_write_part = -1;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
@@ -3131,8 +3210,58 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
 		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[11] == 0 || c[11] == ' ');
+		block_userdata_requested |= starts_with(c, "var_userdata=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[14] == 0 || c[14] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
+		nvt_qup_requested |= ((starts_with(c, "nvt_qup=1") && (c[9] == 0 || c[9] == ' ')) ||
+		    (starts_with(c, "touch_driver=nvt_qup") && (c[20] == 0 || c[20] == ' '))) &&
+		    (c == pi.cmdline || c[-1] == ' ');
+		nfc_pins_requested |= (starts_with(c, "vayu_nfc_pins=1") &&
+		    (c == pi.cmdline || c[-1] == ' ') && (c[15] == 0 || c[15] == ' ')) ||
+		    (starts_with(c, "vayu_nfc_ios=2") &&
+		    (c == pi.cmdline || c[-1] == ' ') && (c[14] == 0 || c[14] == ' '));
+	}
+	if (nvt_qup_requested) {
+		volatile uint32_t *tlmm_east  = (volatile uint32_t *)0x03500000ULL;
+		volatile uint32_t *tlmm_north = (volatile uint32_t *)0x03900000ULL;
+		volatile uint32_t *tlmm_south = (volatile uint32_t *)0x03d00000ULL;
+		tlmm_south[(0x1000u * 100u + 4u) / 4u] = 2u;
+		tlmm_south[(0x1000u * 100u) / 4u] = (2u << 6) | (1u << 9);
+		tlmm_east[(0x1000u * 21u + 4u) / 4u] = 2u;
+		tlmm_east[(0x1000u * 21u) / 4u] = (2u << 6) | (1u << 9);
+		tlmm_north[(0x1000u * 12u + 4u) / 4u] = 2u;
+		tlmm_north[(0x1000u * 12u) / 4u] = (7u << 6) | (1u << 9);
+		tlmm_south[(0x1000u * 122u) / 4u] = 3u;
+		for (unsigned p = 55u; p <= 58u; p++) {
+			tlmm_south[(0x1000u * p) / 4u] = (1u << 2) | (2u << 6);
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		print("nvt_qup: TLMM muxed GPIO 55..58 -> qup17, VDDIO/VCI/RST high\n");
+	}
+	if (nfc_pins_requested) {
+		volatile uint32_t *tlmm_east  = (volatile uint32_t *)0x03500000ULL;
+		volatile uint32_t *tlmm_north = (volatile uint32_t *)0x03900000ULL;
+		uint64_t wait_ticks = READ_SYSREG(CNTFRQ_EL0) / 100ULL;
+		uint64_t t;
+		/* GPIO 39 (SDA), 40 (SCL): func 0 (GPIO), pull-up (3), input (oe=0) */
+		tlmm_north[(0x1000u * 39u) / 4u] = 3u;
+		tlmm_north[(0x1000u * 40u) / 4u] = 3u;
+		/* GPIO 47 (IRQ): func 0 (GPIO), pull-down (1), input (oe=0) */
+		tlmm_east[(0x1000u * 47u) / 4u] = 1u;
+		/* GPIO 48 (FIRM): func 0 (GPIO), output low (oe=1, out=0) */
+		tlmm_east[(0x1000u * 48u + 4u) / 4u] = 0u;
+		tlmm_east[(0x1000u * 48u) / 4u] = (1u << 9);
+		__asm__ volatile("dsb sy" ::: "memory");
+		t = READ_SYSREG(CNTVCT_EL0) + wait_ticks;
+		while (READ_SYSREG(CNTVCT_EL0) < t) {}
+		/* GPIO 102 (VEN): func 0 (GPIO), output high (oe=1, out=1) */
+		tlmm_north[(0x1000u * 102u + 4u) / 4u] = 2u;
+		tlmm_north[(0x1000u * 102u) / 4u] = (1u << 9);
+		__asm__ volatile("dsb sy" ::: "memory");
+		t = READ_SYSREG(CNTVCT_EL0) + wait_ticks;
+		while (READ_SYSREG(CNTVCT_EL0) < t) {}
+		print("vayu_nfc_pins: TLMM GPIO 39/40 (I2C), 47 (IRQ), 48 (FIRM=0), 102 (VEN=1)\n");
 	}
 	if (battery_requested) {
 		charger_start();
@@ -3261,6 +3390,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
 		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
+	/* The physical page consumed by vayu_remote_touch.c; the loader remains on core 0. */
+	{
+		static const char prefix[] = "touch_shared_pa=0x";
+		static const char hex[] = "0123456789abcdef";
+		uint64_t address = (uint64_t)(uintptr_t)&touch_shared;
+
+		touch_shared.magic = LOADER_TOUCH_MAGIC;
+		touch_shared.version = LOADER_TOUCH_VERSION;
+		touch_shared.size = sizeof(touch_shared);
+		touch_shared.head = touch_shared.tail = 0;
+		touch_shared.poll_us = 8000;
+		clean_dcache(address, address + sizeof(touch_shared));
+		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) ba->commandLine[n++] = *c;
+		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) ba->commandLine[n++] = hex[(address >> shift) & 0xf];
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
 	if (battery_requested) {
@@ -3882,6 +4027,31 @@ starts_with(const char *s, const char *prefix)
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, and "oem stop".
  */
+static uint32_t
+touch_number(const char **text)
+{
+	uint32_t value = 0;
+	while (**text == ' ') (*text)++;
+	while (**text >= '0' && **text <= '9') value = value * 10 + (uint32_t)(*(*text)++ - '0');
+	return value;
+}
+
+static int
+touch_enqueue(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	uint64_t control = (uint64_t)(uintptr_t)&touch_shared.head;
+	flush_dcache(control, control + 8);
+	uint32_t head = touch_shared.head, tail = touch_shared.tail;
+	if (tail - head >= LOADER_TOUCH_SAMPLES) return 0;
+	struct loader_touch_sample *sample = &touch_shared.ring[tail % LOADER_TOUCH_SAMPLES];
+	sample->type = type; sample->finger = finger; sample->x = x; sample->y = y;
+	clean_dcache((uint64_t)(uintptr_t)sample, (uint64_t)(uintptr_t)sample + sizeof(*sample));
+	__asm__ volatile ("dmb sy");
+	touch_shared.tail = tail + 1;
+	clean_dcache(control, control + 8);
+	return 1;
+}
+
 static void
 fb_command(char *cmd)
 {
@@ -3898,6 +4068,22 @@ fb_command(char *cmd)
 				((struct kernel_live *)(uintptr_t)running_live)->stop = 1;
 			}
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem touch ")) {
+			const char *p = cmd + 10;
+			int ok = busy;
+			if (ok && starts_with(p, "button ")) {
+				p += 7;
+				uint32_t button = starts_with(p, "lock") ? 1 : starts_with(p, "volup") ? 2 :
+				    starts_with(p, "voldown") ? 3 : starts_with(p, "home") ? 4 : 0;
+				ok = button && touch_enqueue(4, button, 0, 0) && touch_enqueue(5, button, 0, 0);
+			} else if (ok) {
+				uint32_t type = starts_with(p, "down " ) ? 1 : starts_with(p, "move " ) ? 2 :
+				    starts_with(p, "up " ) ? 3 : 0;
+				while (*p && *p != ' ') p++;
+				uint32_t finger = touch_number(&p), x = touch_number(&p), y = touch_number(&p);
+				ok = type && x <= 65535 && y <= 65535 && touch_enqueue(type, finger, x, y);
+			}
+			fb_reply(ok ? "OKAY" : "FAIL", ok ? "" : busy ? "bad touch or ring full" : "no kernel is running");
 		} else if (starts_with(cmd, "getvar:")) {
 			const char *var = cmd + 7;
 			if (str_eq(var, "product")) {
@@ -4103,6 +4289,18 @@ fb_command(char *cmd)
 					fb_reply("OKAY", "");
 				}
 			}
+		} else if (starts_with(cmd, "oem poweroff")) {
+			/* Host-requested full shutdown, also usable while XNU runs on another core. */
+			fb_reply("OKAY", "");
+			BS->stall(200000);       /* let the fastboot reply reach the host */
+			flush_log();
+			psci_call(0x84000008u /* PSCI SYSTEM_OFF */, 0, 0, 0);
+			ke_delay(200000);
+			ST->rt->reset_system(1 /* EfiResetShutdown */, 0, 0, NULL);
+			for (;;) {
+				wdt_pet();
+				ke_delay(100000);
+			}
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
@@ -4183,7 +4381,7 @@ usb_command_loop(void)
 			action = menu_tick_second();
 		}
 		if (action == MENU_NO_ACTION) {
-			if (MENU.needs_redraw) {
+			if (MENU.needs_redraw || MENU.dirty_items || MENU.dirty_countdown) {
 				menu_refresh_state();
 				menu_draw();
 			}

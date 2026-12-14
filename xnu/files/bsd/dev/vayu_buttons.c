@@ -333,6 +333,11 @@ button_look(struct button *b, bool pressed)
 	b->down = pressed;
 	now_text(when, sizeof(when), now);
 	if (pressed) {
+		extern void vayu_cpufreq_wake_boost(void);
+		extern void vayu_audio_voice_step(int delta);
+		vayu_cpufreq_wake_boost();
+		if (b->record == REDWOOD_BUTTON_VOLUME_UP) vayu_audio_voice_step(10);
+		else if (b->record == REDWOOD_BUTTON_VOLUME_DOWN) vayu_audio_voice_step(-10);
 		b->since = now;
 		b->presses++;
 		printf("buttons: %s PRESSED at %s\n", b->name, when);
@@ -558,12 +563,13 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		}
 	}
 	for (unsigned tick = 1;; tick++) {
+		extern volatile bool hakios_display_is_off;
 		buttons_poll();
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(hakios_display_is_off ? 60 : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {

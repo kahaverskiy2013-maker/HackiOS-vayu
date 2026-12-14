@@ -686,18 +686,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	// A memory-device root needs no filesystem kext, so do not sit out the timeout for one
 	char rdEarly[kMaxBootVar];
 	uint64_t bsdWait = 30ULL * kSecondScale;
-	int rdRoot = 0;
 	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) && rdEarly[0] == 'm' && rdEarly[1] == 'd') {
 		bsdWait = kSecondScale / 10;
-		rdRoot = 1;
 	}
 
-	printf("IOFindBSDRoot: waiting for the IOBSD resource (%llu ms)\n", bsdWait / 1000000);
-	if (rdRoot) {
-		/* (bring-up) a RAM-disk root needs no filesystem service: do not wait for one */
-		printf("IOFindBSDRoot: RAM-disk root, not waiting for a filesystem service\n");
-	} else if ((service = IOService::waitForMatchingService(matching, bsdWait))) {
-		printf("IOFindBSDRoot: the IOBSD resource matched\n");
+	if ((service = IOService::waitForMatchingService(matching, bsdWait))) {
 		OSSafeReleaseNULL(service);
 	} else {
 		IOLog("!BSD\n");

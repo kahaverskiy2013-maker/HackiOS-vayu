@@ -18,6 +18,7 @@
 #include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <kern/machine.h>
 #include <arm/cpu_internal.h>
 #include <arm/machine_routines.h>
 #include <arm64/psci_smp.h>
@@ -33,9 +34,19 @@
  * recent part (a ring); room is left for what is appended on the way out (the kernel message
  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
  */
+/*
+ * 8 MB (512 KB from the boot's start, a 6.5 MB ring of the newest, 1 MB kept free for the kernel message buffer
+ * appended on the way out: a full ring had left it no room, and test sessions 231946/003059 came back without
+ * it); before that 7.5 MB of ring and no room; 1.5 MB (256 KB + 1 MB) until 2026-10-25, when
+ * userland logging filled the ring and runs lost their middle (the 151454 IR bursts 5-10). The loader stages up to
+ * 9 MB (loader 1.6).
+ */
+/* Hardware-validation build: retain the proven 1.5 MiB physical layout used by the
+ * 2026-11-21 vayu kernel. Keep a bounded ring while leaving 256 KiB for return text. */
 #define LOADER_LOG_SIZE (1536 * 1024)
 #define LOADER_LOG_HEAD (256 * 1024)
-#define LOADER_LOG_RING (1024 * 1024)
+#define LOADER_LOG_TAIL (256 * 1024)
+#define LOADER_LOG_RING (LOADER_LOG_SIZE - LOADER_LOG_HEAD - LOADER_LOG_TAIL)
 
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
@@ -44,21 +55,33 @@ extern void gic_v3_irq_cpu_shutdown(void);
 
 void loader_log_putc(char c);
 void loader_return(void);
-extern void redwood_adreno_quiesce(void);
-extern void redwood_adreno_stop(void);
-extern void redwood_adreno_minute(void);
-extern void redwood_wifi_stop(void);
-extern void redwood_wifi_quiesce(void);
-extern void redwood_adsp_stop(void);
-extern void redwood_adsp_quiesce(void);
-extern void redwood_ddr_quiesce(void);
-extern void redwood_haptic_quiesce(void);
-extern void redwood_torch_quiesce(void);
-extern void redwood_camera_quiesce(void);
-extern void redwood_mic_quiesce(void);
-extern void redwood_ufs_quiesce(void);
-extern void vayu_usbnet_quiesce(void);          /* bsd/dev/vayu_usbnet.c: DWC3 halted before the loader's USB */
-extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
+extern void hakios_adreno_quiesce(void);
+extern void hakios_adreno_stop(void);
+extern void hakios_adreno_minute(void);
+extern void hakios_wifi_stop(void);
+extern void hakios_wifi_quiesce(void);
+extern void hakios_adsp_stop(void);
+extern void hakios_adsp_quiesce(void);
+extern void hakios_mpss_stop(void);
+extern void hakios_mpss_quiesce(void);
+extern void hakios_ddr_quiesce(void);
+extern void vayu_cpufreq_quiesce(void);
+extern void hakios_haptic_quiesce(void);
+extern void hakios_torch_quiesce(void);
+extern void vayu_audio_quiesce(void);
+extern void vayu_modem_quiesce(void);
+extern void vayu_slpi_quiesce(void);
+extern void vayu_smmu_quiesce(void);        /* bsd/dev/vayu_pas.c: bypass stream matches given back */
+extern void vayu_mdp_quiesce(void);
+extern void vayu_haptic_quiesce(void);
+extern void vayu_camera_quiesce(void);
+extern void vayu_venus_quiesce(void);          /* bsd/dev/vayu_venus.c: the video encoder stopped, if M1 started it */
+extern void hakios_camera_quiesce(void);
+extern void hakios_mic_quiesce(void);
+extern void hakios_ufs_quiesce(void);
+extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
+extern void vayu_ir_quiesce(void);              /* bsd/dev/vayu_ir.c: an IR transfer in flight, cancelled */
+extern void vayu_usbnet_quiesce(void);          /* bsd/dev/vayu_usbnet.c: the USB controller, if it took it */
 void loader_checkpoint(uint64_t n);
 
 /* Also referenced from the early exception vector in start.s. */
@@ -71,9 +94,9 @@ static uint64_t loader_l1[512] __attribute__((aligned(4096)));
 static uint64_t loader_l2[512] __attribute__((aligned(4096)));
 
 static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
+static uint64_t loader_log_total;        /* characters ever put in: the live log's positions (loader_log_copy) */
 static bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
-static char     loader_log_scratch[LOADER_LOG_RING];
 
 /*
  * Characters come from every processor, and from interrupt handlers on top of whatever was
@@ -134,44 +157,10 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
-/*
- * The last bytes of the kernel log, in order, for the boot overlay. Only the tail is copied: the
- * overlay shows a handful of lines and the log itself is megabytes by the time the system is up.
- */
-void
-loader_log_window(char *out, uint32_t outsz)
-{
-	uint32_t len, ring_at, total, start, head = LOADER_LOG_HEAD, ring = LOADER_LOG_RING;
-
-	if (outsz < 2) {
-		return;
-	}
-	out[0] = 0;
-	len = loader_log_len;
-	if (len > head + ring) {
-		len = 0;
-	}
-	ring_at = loader_log_ring_at;
-	total = (!loader_log_wrapped || ring_at >= ring) ? len : head + ring;
-	start = total > outsz - 1 ? total - (outsz - 1) : 0;
-	for (uint32_t p = start; p < total; p++) {
-		char c;
-
-		if (!loader_log_wrapped || ring_at >= ring || p < head) {
-			c = loader_log[p];
-		} else if (p < head + (ring - ring_at)) {
-			c = loader_log[head + ring_at + (p - head)];
-		} else {
-			c = loader_log[head + (p - head - (ring - ring_at))];
-		}
-		out[p - start] = (c == '\n' || c == '\t' || (c >= 0x20 && c < 0x7f)) ? c : '.';
-	}
-	out[total - start] = 0;
-}
-
 static void
 loader_log_put_locked(char c)
 {
+	loader_log_total++;
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
 			loader_log[loader_log_len++] = c;
@@ -188,12 +177,23 @@ loader_log_put_locked(char c)
 	}
 }
 
+static void
+loader_log_reverse(char *p, uint32_t n)
+{
+	for (uint32_t i = 0, j = n; i + 1 < j; i++, j--) {
+		char t = p[i];
+
+		p[i] = p[j - 1];
+		p[j - 1] = t;
+	}
+}
+
 /* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */
 static void
 loader_log_linearize(void)
 {
-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
-	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
+	static const char note[] = "\n\n[... the log between the first 512 KB and the last 6.5 MB was dropped ...]\n\n";
+	uint32_t n = LOADER_LOG_HEAD;
 
 	if (loader_log_linear) {
 		return;
@@ -202,12 +202,12 @@ loader_log_linearize(void)
 	if (!loader_log_wrapped) {
 		return;
 	}
-	__builtin_memcpy(loader_log_scratch, loader_log + LOADER_LOG_HEAD + loader_log_ring_at, older);
-	__builtin_memcpy(loader_log_scratch + older, loader_log + LOADER_LOG_HEAD, loader_log_ring_at);
+	/* the ring rotated in place so that its oldest character comes first: three reversals, no second buffer */
+	loader_log_reverse(loader_log + LOADER_LOG_HEAD, loader_log_ring_at);
+	loader_log_reverse(loader_log + LOADER_LOG_HEAD + loader_log_ring_at, LOADER_LOG_RING - loader_log_ring_at);
+	loader_log_reverse(loader_log + LOADER_LOG_HEAD, LOADER_LOG_RING);
 	/* the note takes the place of the oldest characters of the ring */
 	__builtin_memcpy(loader_log + n, note, sizeof(note) - 1);
-	n += sizeof(note) - 1;
-	__builtin_memcpy(loader_log + n, loader_log_scratch + sizeof(note) - 1, LOADER_LOG_RING - (sizeof(note) - 1));
 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
 }
 
@@ -234,8 +234,13 @@ struct loader_live {
 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
-	volatile uint64_t usb_take;     /* this kernel asks the loader to let go of the USB controller */
-	volatile uint64_t usb_given;    /* the loader says the controller is the kernel's */
+	uint64_t magic3;                /* "XNULIVE3": the kernel has what follows */
+	volatile uint64_t usb_take;     /* ours: 1 = this kernel wants the USB controller (usb_handover=1) */
+	volatile uint64_t usb_given;    /* the loader's: 1 = it no longer touches USB in this run */
+	uint64_t magic4;                /* "XNULIVE4": what follows is there */
+	volatile uint64_t reboot_mode;  /* ours: what the loader does after this run: 1 reset (iOS again), 2 reset into
+	                                 * stock fastboot (loader 2.4; does not work on vayu), 3 stay in its USB
+	                                 * command mode (loader 2.5) */
 };
 
 /*
@@ -243,7 +248,7 @@ struct loader_live {
  * loader to hand to the host once the kernel is back. { physical address, bytes, kernel address }.
  */
 uint64_t loader_recording[3];
-/* ... and of the sound (/dev/redwood-audio makes one with boot-arg rec_sound). */
+/* ... and of the sound (/dev/hakios-audio makes one with boot-arg rec_sound). */
 uint64_t loader_sound[3];
 
 struct loader_live loader_live = {
@@ -251,27 +256,86 @@ struct loader_live loader_live = {
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = 0x334556494c554e58ULL, .usb_take = 0, .usb_given = 0,
+	.magic4 = 0x344556494c554e58ULL, .reboot_mode = 0,
 };
 
-/* The USB handover (bsd/dev/vayu_usbnet.c): the watchdog thread of the kernel asks, the loader
- * answers through the same struct, and both ends clean the cache line. */
+/*
+ * vayu_usbnet_ecm.c's command port ("fastboot"): the end of this run is to be a reset into fastboot,
+ * which the loader does with the firmware's own call (ResetSystem with ABL's RESET_PARAM, mode 2) once
+ * the kernel is back -- so the restart must come back to the loader, not go to PSCI (loader_end_request).
+ */
+void loader_live_reboot_mode_set(uint64_t mode);
+void loader_live_stop_set(void);
+
+/* The end of the run, as "xl stop" asks for it: loader_stop_poll() sees this within a second. */
+void
+loader_live_stop_set(void)
+{
+	loader_live.stop = 1;
+	__builtin_arm_dsb(0xf);
+}
+
+void
+loader_live_reboot_mode_set(uint64_t mode)
+{
+	loader_live.reboot_mode = mode;
+	__builtin_arm_dsb(0xf);
+}
+
+/*
+ * The live log (vayu_usbnet_ecm.c, TCP 5140): characters from *pos on, at most max, *pos moved on.
+ * Positions count every character ever put in: the head (the first LOADER_LOG_HEAD) stays as it is,
+ * the ring keeps the last LOADER_LOG_RING of the rest; a reader that fell further behind than the
+ * ring (less a margin for the writer) skips ahead. No lock: a character torn by a writer on another
+ * processor is the worst that can happen, and the reader must never wait for one.
+ */
+uint32_t loader_log_copy(uint64_t *pos, char *out, uint32_t max);
+
+uint32_t
+loader_log_copy(uint64_t *pos, char *out, uint32_t max)
+{
+	uint64_t total = os_atomic_load(&loader_log_total, relaxed);
+	uint32_t n = 0;
+
+	if (loader_log_linear) {
+		return 0;               /* (the run is ending: the pieces are being put in order) */
+	}
+	if (*pos >= LOADER_LOG_HEAD && total > *pos && total - *pos > LOADER_LOG_RING - 65536) {
+		*pos = total - (LOADER_LOG_RING - 65536);
+	}
+	while (n < max && *pos < total) {
+		out[n++] = *pos < LOADER_LOG_HEAD ? loader_log[*pos] :
+		    loader_log[LOADER_LOG_HEAD + (*pos - LOADER_LOG_HEAD) % LOADER_LOG_RING];
+		(*pos)++;
+	}
+	return n;
+}
+
+/*
+ * The handover, for a driver that takes a controller the loader's UEFI also drives (bsd/dev/
+ * vayu_usbnet.c with usb_handover=1): the kernel writes usb_take = 1, the loader stops touching
+ * the device and writes usb_given = 1, and only then does the kernel program it. Here rather than
+ * in the driver so that the struct stays this file's.
+ */
 uint64_t
 loader_live_usb_take(void)
 {
 	return loader_live.usb_take;
 }
 
-uint64_t
-loader_live_usb_given(void)
-{
-	return loader_live.usb_given;
-}
-
 void
 loader_live_usb_take_set(uint64_t value)
 {
 	loader_live.usb_take = value;
-	__builtin_arm_dsb(0xf);
+	__asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&loader_live.usb_take) : "memory");
+}
+
+uint64_t
+loader_live_usb_given(void)
+{
+	__asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(&loader_live.usb_given) : "memory");
+	return loader_live.usb_given;
 }
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
@@ -417,10 +481,55 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+/*
+ * What the end of the run does when the user asked for it (osfmk/kern/machine.c, host_reboot():
+ * a reboot(2) from the system -- "slide to power off" is one, with HOST_REBOOT_HALT). The ways out
+ * this kernel had before are the loader's: it takes the log and the phone stays in its hands. The
+ * two from the firmware (PSCI SYSTEM_OFF and SYSTEM_RESET) are what the user expects the buttons
+ * to do; the boot arguments choose, and a firmware that refuses them puts the loader's way back:
+ *
+ *   halt_psci=0       neither -- both ends are the loader's, exactly as before;
+ *   restart_loader=1  a restart is the loader's (its log is what a run being studied is for),
+ *                     a power-off is still the firmware's.
+ *
+ * A panic, a timed return (loader_return_after) or "xl stop" never asks, so nothing of this
+ * touches their way out.
+ */
+#define LOADER_END_RETURN       0       /* back to the boot loader (what everything else does) */
+#define LOADER_END_POWER_OFF    1       /* PSCI SYSTEM_OFF */
+#define LOADER_END_RESTART      2       /* PSCI SYSTEM_RESET */
+
+#if defined(GENERIC_PSCI_SMP)
+static int loader_end_action = LOADER_END_RETURN;
+#endif
+
+void
+loader_end_request(boolean_t restart)
+{
+#if defined(GENERIC_PSCI_SMP)
+	uint32_t psci = 1, to_loader = 0;
+
+	if (PE_parse_boot_argn("halt_psci", &psci, sizeof(psci)) && psci == 0) {
+		return;
+	}
+	if (restart && PE_parse_boot_argn("restart_loader", &to_loader, sizeof(to_loader)) && to_loader) {
+		return;
+	}
+	if (restart && loader_live.reboot_mode != 0) {
+		return;                 /* (into fastboot: the loader's to do, loader_live_reboot_mode_set) */
+	}
+	loader_end_action = restart ? LOADER_END_RESTART : LOADER_END_POWER_OFF;
+#else
+	(void)restart;
+#endif
+}
+
 void
 loader_return(void)
 {
 #if defined(GENERIC_PSCI_SMP)
+	printf("loader: the end of the run is here (action %d: 0 loader, 1 SYSTEM_OFF, 2 SYSTEM_RESET)\n",
+	    loader_end_action);
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of
 	 * this is done by the boot processor, the one the loader gave us. This call comes back
@@ -428,16 +537,27 @@ loader_return(void)
 	 */
 	psci_smp_stop_others();
 #endif
-	redwood_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
-	vayu_usbnet_quiesce();          /* DWC3 back to halt before the loader restarts its fastboot USB function */
-	redwood_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
-	redwood_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
-	redwood_adsp_quiesce();         /* nor the audio DSP */
-	redwood_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
-	redwood_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
-	redwood_torch_quiesce();        /* the flashlight off, if it was lit */
-	redwood_camera_quiesce();       /* the camera powered down, if it was powered up */
-	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+	hakios_adsp_quiesce();         /* nor the audio DSP */
+	hakios_mpss_quiesce();         /* nor the modem */
+	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+	vayu_cpufreq_quiesce();         /* vayu: the OSM core and L3 rows the firmware had left */
+	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+	vayu_audio_quiesce();           /* vayu's speaker amplifiers into shutdown, if a step let them out */
+	vayu_modem_quiesce();           /* vayu's modem stopped through TrustZone, if the probe started it */
+	vayu_slpi_quiesce();            /* vayu's sensors DSP stopped through TrustZone, if the probe started it */
+	vayu_smmu_quiesce();            /* then the SMMU matches its DMA used, as found */
+	vayu_mdp_quiesce();             /* the boot framebuffer back on the panel, if vayu_mdp=2 flipped it */
+	vayu_haptic_quiesce();          /* vayu's PM8150B haptics: PLAY off, module off, if anything was written */
+	vayu_camera_quiesce();          /* vayu: a camera sensor this probe powered, off again */
+	vayu_venus_quiesce();           /* vayu: the video encoder's firmware, SMMU context and MM3 vote, if M1 took them */
+	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
+	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	vayu_ir_quiesce();              /* the IR blaster's transfer stopped, if one was in flight */
+	vayu_usbnet_quiesce();          /* the USB controller stopped, if vayu_usbnet=2/3 took it from the loader */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -454,6 +574,33 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+#if defined(GENERIC_PSCI_SMP)
+	/*
+	 * The user's own way out: everything above is quiet and the other processors are off, so the
+	 * firmware is asked to end the system itself. The call does not come back when it is taken
+	 * (and then this log, with the memory it is in, goes with the system); when it is refused --
+	 * a hypervisor with only the CPU_* calls -- the status says so and the loader takes the run as
+	 * it always did. A panic that happened on the way here (the shutdown timed out, a driver
+	 * faulted) is not this: its log is what the loader is for, so it always goes back.
+	 */
+	if (loader_end_action != LOADER_END_RETURN && !panic_active()) {
+		bool power_off = loader_end_action == LOADER_END_POWER_OFF;
+		int64_t status;
+
+		/* Interrupts are off here: printf() would panic ("Console I/O from interrupt-disabled context"),
+		 * so the loader's own log is written to directly. */
+		loader_log_puts(power_off ? "\n--- PSCI SYSTEM_OFF ---\n" : "\n--- PSCI SYSTEM_RESET ---\n");
+		status = power_off ? psci_system_off() : psci_system_reset();
+		{
+			char line[96];
+
+			snprintf(line, sizeof(line), "--- PSCI SYSTEM_%s refused (%d): back to the loader ---\n",
+			    power_off ? "OFF" : "RESET", (int)status);
+			loader_log_puts(line);
+		}
+		loader_end_action = LOADER_END_RETURN;  /* once is enough if the loader is the way out again */
+	}
+#endif /* defined(GENERIC_PSCI_SMP) */
 	loader_jump(0, 0);
 }
 
@@ -496,10 +643,11 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	if (!as_panic) {
-		redwood_var_save_on_return();   /* the data volume kept, while the system is still whole */
-		redwood_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
-		redwood_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		redwood_adsp_stop();            /* and the audio DSP */
+		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		hakios_adsp_stop();            /* and the audio DSP */
+		hakios_mpss_stop();            /* and the modem */
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -527,6 +675,36 @@ loader_return_timer_init(void)
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
 /*
+ * halt_test=N: ask for the user's way out N seconds after boot, without iOS. It walks the same path a
+ * "slide to power off" should take -- loader_end_request(FALSE) -> halt_all_cpus(FALSE) ->
+ * loader_return() -> PSCI SYSTEM_OFF -- so the next run can tell "iOS never called reboot(2)" from
+ * "the kernel's end of the run is broken". On QEMU the VM simply goes away.
+ */
+static void
+loader_halt_test(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	printf("\n--- halt_test: the end of the run is asked for as a power-off ---\n");
+	loader_end_request(FALSE);
+	halt_all_cpus(FALSE);
+}
+
+__startup_func
+static void
+loader_halt_test_init(void)
+{
+	uint32_t seconds = 0;
+	uint64_t deadline;
+
+	if (!PE_parse_boot_argn("halt_test", &seconds, sizeof(seconds)) || seconds == 0) {
+		return;
+	}
+	thread_call_t call = thread_call_allocate(loader_halt_test, NULL);
+	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(call, deadline);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_halt_test_init);
+
+/*
  * A loader that watches from another core also listens to the host, and passes on a request to
  * end the run ("xl stop") by setting loader_live.stop. Look once a second.
  */
@@ -542,10 +720,10 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
-		redwood_var_save_on_return();
-		redwood_adreno_stop();
-		redwood_wifi_stop();
-		redwood_adsp_stop();
+		hakios_var_save_on_return();
+		hakios_adreno_stop();
+		hakios_wifi_stop();
+		hakios_adsp_stop();
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
@@ -573,61 +751,6 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
 
-/*
- * The loader reads the kernel's log while the kernel runs (note_kernel_progress): it reads
- * loader_log, which otherwise is only filled from the message buffer on the way back. Copy what
- * printf() has added to the message buffer into loader_log every second, so that a kernel that
- * hangs -- and so never gets the chance to hand its log over -- still leaves the lines up to the
- * hang where a watching loader can read them.
- */
-static thread_call_t loader_log_sync_call;
-static int loader_log_sync_at;
-
-static void
-loader_log_sync(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
-{
-	uint64_t deadline;
-
-	if (msgbufp != NULL && msgbufp->msg_bufc != NULL && msgbufp->msg_size > 0 && msgbufp->msg_bufx >= 0 &&
-	    msgbufp->msg_bufx < msgbufp->msg_size) {
-		int at = loader_log_sync_at;
-
-		if (at > msgbufp->msg_bufx) {
-			/* the buffer wrapped: the tail of the old pass, then the new one from the start */
-			for (int i = at; i < msgbufp->msg_size; i++) {
-				if (msgbufp->msg_bufc[i] != 0) {
-					loader_log_putc(msgbufp->msg_bufc[i]);
-				}
-			}
-			at = 0;
-		}
-		for (int i = at; i < msgbufp->msg_bufx; i++) {
-			if (msgbufp->msg_bufc[i] != 0) {
-				loader_log_putc(msgbufp->msg_bufc[i]);
-			}
-		}
-		loader_log_sync_at = msgbufp->msg_bufx;
-	}
-	{
-		/* bring-up: do the timer interrupts arrive, and does the arming keep happening? */
-		extern volatile uint64_t gic_vtimer_ticks;
-		extern uint64_t timer_arm_last_tval, timer_arm_count;
-		static uint64_t seen_ticks, seen_arms;
-		static unsigned quiet;
-		if (gic_vtimer_ticks != seen_ticks || timer_arm_count != seen_arms) {
-			seen_ticks = gic_vtimer_ticks;
-			seen_arms = timer_arm_count;
-			quiet = 0;
-		} else if (++quiet == 3 || quiet == 10 || quiet == 30) {
-			printf("timer: %llu interrupts so far, %llu arms, last tval %llu, daif %#llx (still)\n",
-			    seen_ticks, seen_arms, timer_arm_last_tval, __builtin_arm_rsr64("DAIF"));
-		}
-	}
-
-	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(loader_log_sync_call, deadline);
-}
-
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
 extern unsigned int memorystatus_available_pages, memorystatus_available_pages_critical,
@@ -642,11 +765,11 @@ extern void MiniIOSurfaceUsage(uint32_t *count, uint64_t *bytes);
  * daemons, and once none is left and it is below the second, whatever is next in line -- the
  * window server included.
  */
-void redwood_memory_line(char *buf, size_t len);
+void hakios_memory_line(char *buf, size_t len);
 
-/* The line itself (also kern.redwood_memory, for a job list to keep: bsd/miscfs/apfs/apfs_vfsops.c) */
+/* The line itself (also kern.hakios_memory, for a job list to keep: bsd/miscfs/apfs/apfs_vfsops.c) */
 void
-redwood_memory_line(char *buf, size_t len)
+hakios_memory_line(char *buf, size_t len)
 {
 #define MB(pages)       ((unsigned int)(((uint64_t)(pages) * PAGE_SIZE) >> 20))
 	uint32_t surfaces = 0;
@@ -669,9 +792,9 @@ memory_report(void)
 {
 	char line[256];
 
-	redwood_memory_line(line, sizeof(line));
+	hakios_memory_line(line, sizeof(line));
 	printf("%s", line);
-	redwood_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
+	hakios_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
@@ -692,16 +815,10 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	}
-	/* bring-up: a line every beat, so that a phone that stops talking shows whether the kernel still runs */
-	if (hv_wdt_enabled) {
-		printf("alive: heartbeat %llu, %llu s of kernel time\n", loader_live.heartbeat, (uint64_t)(mach_absolute_time() / 1000000000ULL));
-	}
 
 	clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(hv_wdt_call, deadline);
 }
-
-extern void redwood_bootui_start(void);
 
 __startup_func
 static void
@@ -710,15 +827,5 @@ hv_wdt_pet_init(void)
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);
-	redwood_bootui_start();
-	/* the timer's interrupt is a Group 0 one (FIQ) on this firmware: enable it once the clock
-	 * and the interrupt machinery are up (see gic_v3_irq.c) */
-	/* (the timer's PPI is Group 0/secure on this firmware: enabling Group 0 at EL1 only produces
-	 * an FIQ storm -- see docs/VAYU.md; the way out is on the secure side or a virtual timer) */
-	/* the log a watching loader reads while the kernel runs (note_kernel_progress) */
-	loader_log_sync_call = thread_call_allocate(loader_log_sync, NULL);
-	if (loader_log_sync_call != NULL) {
-		loader_log_sync(NULL, NULL);
-	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);

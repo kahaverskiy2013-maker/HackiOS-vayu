@@ -3,7 +3,7 @@
  *
  * Boot-arg vayu_usbnet=1: a look at the controller as the loader's UEFI left it, reading only.
  * vayu_usbnet=2: take it from the loader (usb_handover=1) and enumerate as CDC-ECM; no interface.
- * vayu_usbnet=3: and carry frames, between the host's usb0 and this kernel's en0: configd configures en0
+ * vayu_usbnet=3: and carry frames, between the host's usb0 and this kernel's en2: configd configures en2
  *   (DHCP from the host) through its IOKit object; usbnet_static=1 sets 10.11.0.2/24 and the default
  *   route through 10.11.0.1 from the kernel instead.
  * usb_handover=1 without vayu_usbnet= means level 3.
@@ -56,7 +56,7 @@ void vayu_usbnet_setup_arm(void);
 
 /* ---- the ECM side, for the event loop -------------------------------------------------------- */
 
-void vayu_usbnet_ecm_init(void);        /* level 3: en0 and its address, once the controller runs */
+void vayu_usbnet_ecm_init(void);        /* level 3: en2 and its address, once the controller runs */
 void vayu_usbnet_ecm_ep_event(unsigned int phys, uint32_t event, uint32_t status, uint32_t param);
 void vayu_usbnet_ecm_disconnect(void);
 void vayu_usbnet_ecm_reset(void);

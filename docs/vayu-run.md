@@ -45,11 +45,14 @@ loader уже загружен, после предыдущей сессии в�
 Запустите актуальный собранный kernel для vayu:
 
 ```sh
+XL_KERNEL="$PWD/xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837" \
 XL_SECS=900 XL_FOLLOW=10 XL_FOLLOW_KEEP=1 \
-XL_CMDLINE='debug=0 cpus=8 rd=md0 touchscreen=1 ts_norst=1 ts_poll=1 touch_poll_us=8000 touch_log=0 bootcpu=7 buttons=1 cpufreq=1 cpufreq_profile=1 ddr=2 gpu=1 adreno_speed=4 battery=1 caenv=FD_MESA_DEBUG=sysmem ca_vbl=1 fb_threads=6 glwait=0' \
+XL_CMDLINE='debug=0 cpus=8 rd=md0 touchscreen=1 ts_norst=1 ts_poll=1 touch_poll_us=8000 touch_log=0 bootcpu=7 buttons=1 cpufreq=1 cpufreq_profile=1 ddr=2 gpu=1 adreno_speed=4 battery=1 caenv=FD_MESA_DEBUG=sysmem ca_vbl=1 fbscale=3 fb_filter=2 fb_threads=6 fb_pri=92 fb_hz=120 fb_ca_hz=120 fb_queue=2 glwait=0 wallpaper_fallback=1 cam=5 cam_after=0' \
 ./xl run
 ```
 
+
+Для vayu оба варианта панели J20S в device tree описаны как 1080×2400 при 120 Гц. `fb_hz=120` задаёт ритм предъявления кадров в MiniIOMobileFramebuffer, а `fb_ca_hz=120` публикует 120 Гц для CoreAnimation. Это не перепрограммирует DSI-контроллер: физическую частоту нужно подтвердить отдельно. Диагностический запуск может добавить `display_probe=1 fb_measure=1 fb_intf=0x0ae6b800`; сначала выполняется безопасная проверка и включение шинного такта display-регистров, затем `fb_measure` считает реальные обновления INTF1. Не добавляйте `cam_mode=4`, если проверяется экран, а не режим камеры 1080p120.
 
 Сессия ограничена 900 секундами. `./xl run` печатает живой лог, а `XL_FOLLOW_KEEP=1` сохраняет
 снимки лога в `logs/`. У vayu линия прерывания сенсора не работает, поэтому обычный профиль

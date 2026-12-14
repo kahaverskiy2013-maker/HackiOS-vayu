@@ -1,0 +1,8 @@
+# Start CoreMedia only after the initial launchd/SpringBoard batch is free.
+# The trailing '&' is handled by Redwood init, so the demo job itself returns
+# immediately and does not hold the first desktop behind the camera daemon.
+/jb/usr/bin/sh /redwood/bin/media_bootstrap 60 &
+# The loader build used on this phone has no USB oem-touch command. Replay the same gesture
+# inside iOS after mediaserverd is registered: unlock, then open the Camera icon and leave its
+# preview up long enough for the capture services and crash status to be logged.
+/redwood/bin/rwtouch wait 10 swipe 0.5 0.985 0.5 0.3 200 wait 55 tap 0.845 0.36 wait 40

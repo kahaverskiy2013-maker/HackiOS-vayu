@@ -1,0 +1,4 @@
+# Quiet job list: no diagnostics, nothing printed to the console.
+# The demo launchd job (com.redwood.demo) runs this file; an empty list means
+# it starts and exits at once. The system jobs (thermald, wifi, varstore) are
+# separate plists and are not affected.

@@ -2634,6 +2634,7 @@ chip_fw_info(void)
  * low pressure on its own no longer rejects a record.
  */
 static uint32_t min_pressure = 2;
+static uint32_t min_width = 5;          /* ts_minwidth=N: ignore hover/light brush before finger down */
 
 /* Which fingers were down in the last report, and where. */
 static struct {
@@ -2720,6 +2721,9 @@ touch_report(const uint8_t *report)
 		 * when its pressure is low *and* its width is a sliver.
 		 */
 		if (min_pressure != 0 && points[i].pressure < min_pressure && points[i].width <= 1) {
+			continue;
+		}
+		if (!contact[id].down && min_width != 0 && points[i].width < min_width) {
 			continue;
 		}
 		x = points[i].x >= max_x ? 65535 : points[i].x * 65535 / max_x;
@@ -3305,7 +3309,9 @@ vayu_touch_thread(void *parameter, wait_result_t wait_result)
 	(void)wait_result;
 
 	/* bsd_init() starts this thread once it is done, so there is nothing to wait for here. */
+	printf("vayu-touch: thread running, waiting 300 ms before bring-up\n");
 	sleep_ms(300);
+	printf("vayu-touch: thread: bring-up begins\n");
 
 	if (touch_sim) {
 		touch_sim_run();
@@ -3353,24 +3359,35 @@ vayu_touch_thread(void *parameter, wait_result_t wait_result)
 		if (PE_parse_boot_argn("ts_minpressure", &mp, sizeof(mp))) {
 			min_pressure = mp;
 		}
-		printf("vayu-touch: a finger needs pressure %u\n", min_pressure);
+		PE_parse_boot_argn("ts_minwidth", &min_width, sizeof(min_width));
+		printf("vayu-touch: a finger needs pressure %u, width %u\n", min_pressure, min_width);
 	}
 	printf("vayu-touch: ready; polling=%u, INT looked at every %u us (active %s), bit delay %u us\n",
 	    ts_poll, poll_us, inthigh ? "high" : "low", bitbang_us);
 	uint32_t report_count = 0;
-	uint32_t idle_looks = 0;            /* looks in a row with no report while a finger is down */
-	uint32_t stuck_looks = (ts_poll ? 500000u : 120000u) / (poll_us ? poll_us : 2000);
+	uint32_t idle_us = 0;               /* us in a row with no report while a finger is down */
+	uint32_t stuck_us = ts_poll ? 500000u : 120000u;
 	uint8_t last_report[VAYU_NVT_REPORT_LEN];
 	bool have_report = false;
 
-	if (stuck_looks < 8) {
-		stuck_looks = 8;
+	if (stuck_us < 16000u) {
+		stuck_us = 16000u;
 	}
 
 	/* Set page to EVENT_BUF once before the polling loop */
 	vayu_nvt_set_page(&nvt_bus, VAYU_NVT_EVENT_BUF);
 
 	for (;;) {
+		extern volatile bool hakios_display_is_off;
+		if (hakios_display_is_off) {
+			if (touch_any_down()) {
+				touch_release_all();
+			}
+			idle_us = 0;
+			have_report = false;
+			sleep_ms(250);
+			continue;
+		}
 		/*
 		 * The event buffer is a snapshot, not a queue: asking again without a fresh report
 		 * gives the same bytes. So a read identical to the last one means the chip has nothing
@@ -3458,20 +3475,23 @@ vayu_touch_thread(void *parameter, wait_result_t wait_result)
 		 * interrupt mode can, and only an idle line means the chip has let go. */
 		bool chip_quiet = ts_poll ? saw_blank : !(inthigh ? end_int != 0 : end_int == 0);
 
-		if (touch_any_down()) {
+		bool down = touch_any_down();
+		uint32_t wait_us = down && poll_us > 3000 ? 3000 : poll_us;
+
+		if (down) {
 			if (!chip_quiet || fresh) {
-				idle_looks = 0;
-			} else if (++idle_looks > stuck_looks) {
+				idle_us = 0;
+			} else if ((idle_us += wait_us) > stuck_us) {
 				printf("vayu-touch: no report for %u ms with a finger down; releasing it\n",
-				    idle_looks * poll_us / 1000);
+				    idle_us / 1000);
 				touch_release_all();
-				idle_looks = 0;
+				idle_us = 0;
 			}
 		} else {
-			idle_looks = 0;
+			idle_us = 0;
 		}
 
-		sleep_us(poll_us);
+		sleep_us(wait_us);
 		extern void thread_yield_to_preemption(void);
 		thread_yield_to_preemption();
 	}
@@ -3484,8 +3504,10 @@ vayu_touch_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) {
+		printf("vayu-touch: init: touchscreen=%u, not enabled\n", enabled);
 		return;
 	}
+	printf("vayu-touch: init: touchscreen=%u, starting the thread\n", enabled);
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	if (poll_us < 500 || poll_us > 50000) {
 		poll_us = 8000;

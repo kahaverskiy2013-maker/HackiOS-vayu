@@ -41,6 +41,54 @@ Based on the original **HackiOS** work by OOSEX GANG, with drivers, bootloader, 
 3. Reboot to **TWRP** → **Install** → the zip → swipe.
 4. **Reboot System**; iOS starts from the `xnuloader` menu automatically after 15 s.
 
+---
+
+## 📦 How to join the two archive parts
+
+GitHub limits a release file to 2 GiB, so the ROM is published as two 7-Zip volumes:
+
+| File | Size |
+|---|---|
+| `HackiOS-vayu-1.0-kugg_tech.zip.7z.001` | 1,992,294,400 bytes |
+| `HackiOS-vayu-1.0-kugg_tech.zip.7z.002` | 487,855,732 bytes |
+
+1. Download **both** files into the **same folder**, don't rename them.
+2. **Windows**: install [7-Zip](https://www.7-zip.org/), right-click `.001` → **7-Zip → Extract Here**. `.002` is picked up automatically.
+3. **Linux**: `7z x HackiOS-vayu-1.0-kugg_tech.zip.7z.001` (package `p7zip-full`).
+4. **macOS**: `brew install p7zip`, then `7z x HackiOS-vayu-1.0-kugg_tech.zip.7z.001`.
+5. You get one **`HackiOS-vayu-1.0-kugg_tech.zip`** (~2.5 GB) — **do not unzip it**, it is the TWRP flashable.
+6. Verify SHA-256 (`sha256sum -c SHA256SUMS.txt`, or `certutil -hashfile <file> SHA256` on Windows):
+
+```
+dd5bedca0261fa14bc75e87a3a1c480879bfc3b5472da3316585a27b5e29079e  HackiOS-vayu-1.0-kugg_tech.zip
+16d478793ba44dbd1e3d1f4cd231bec7c3c159b3e532cb46ce06cc7d3c0348db  HackiOS-vayu-1.0-kugg_tech.zip.7z.001
+3198fd74e2cfe003ff357cffc717daf6f1f3f9a6be49b87f8d7b527cdad85880  HackiOS-vayu-1.0-kugg_tech.zip.7z.002
+4dc86b30d1dcace51913917624f89373ff6349dbd31e154a2dfd01ce31148aba  HackiOS-vayu-Restore-Android.zip
+7921ca7d68cd1842463d795d37f1a49dff379bcf40db957a5a21343620918211  VayuTouch.ipa
+```
+
+> "Unexpected end of data" / "Data error" means a volume is incomplete — re-download and compare hashes.
+
+## 🧩 What is inside the flashable zip
+- `boot.img` — XNU 8796 (iOS 16.5) kernel + `xnuloader` + initramfs with `init`.
+- `system/part_00..02` — `system.apfs` split into chunks ≤ 900 MiB (written to the tail of `super`).
+- `tools/write-sysimg.sh`, `META-INF/` — TWRP installer (checks the device is `vayu`, writes `boot`, verifies blocks after writing).
+- Install banner: `HackiOS v1.0 for POCO X3 Pro (vayu)` / `by kugg_tech`.
+
+## 🔧 Other release files
+- `HackiOS-vayu-Restore-Android.zip` — restore the stock Android boot (then **Format Data** in TWRP).
+- `VayuTouch.ipa` — the VayuTouch app (already built into the ROM; the `.ipa` is for manual install via TrollStore).
+- `SHA256SUMS.txt` — checksums.
+
+## ❓ FAQ
+**Will I lose Android data?** Yes — `userdata` is formatted to HFS+ on first boot. Back up first.
+**Can I go back to Android?** Yes: `Restore-Android.zip` in TWRP + Format Data.
+**Other phones?** No, POCO X3 Pro (`vayu`) only; the installer refuses other devices.
+**One half of the screen is mirrored.** Open VayuTouch and pick mode 1–13 (persists across reboots).
+**Hot phone / poor battery.** No deep sleep yet. Use the Balanced profile in VayuPerformance; refresh is capped at 60–65 Hz.
+**Won't boot.** Pick `Reboot to Android` in the `xnuloader` menu and flash `Restore-Android.zip`; file an Issue with a log (`fastboot oem log`).
+**App Store apps?** No (no SEP/FairPlay). Use `.ipa` via TrollStore or packages via Sileo.
+
 ## 🌱 The project is actively developed
 v1.0 is just the beginning: better battery (deep sleep), Bluetooth/GPS, calls, Metal and more panel support are planned. New versions will appear in **Releases**.
 

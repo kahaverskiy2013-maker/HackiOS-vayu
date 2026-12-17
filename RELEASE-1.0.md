@@ -1,46 +1,22 @@
-# HackiOS v1.0 for POCO X3 Pro (`vayu`) — by kugg_tech
+# HackiOS v1.0 — POCO X3 Pro (vayu) · by kugg_tech
 
-Первая публичная релизная сборка **HackiOS (iOS 16.5 / XNU `8796.121.2`)** для **POCO X3 Pro (`vayu`)** в формате единого TWRP-архива.
+**Experimental iOS 16.5 port / Экспериментальный порт iOS 16.5.**
 
----
+⚠️ **RU:** при первом запуске `userdata` Android форматируется в HFS+ — все данные Android будут стёрты. Сделайте бэкап.
+⚠️ **EN:** on first boot Android `userdata` is formatted to HFS+ — all Android data is erased. Back up first.
 
-## ⚠️ ОБЯЗАТЕЛЬНО ПРОЧИТАЙТЕ ПЕРЕД УСТАНОВКОЙ
+## Скачать / Download
+Скачайте **оба** файла `.7z.001` и `.7z.002` в одну папку и распакуйте `.001` через 7-Zip → получится `HackiOS-vayu-1.0-kugg_tech.zip` (не распаковывать, шить в TWRP). Подробно: [README.ru.md](README.ru.md) · [README.en.md](README.en.md).
+Download **both** `.7z.001` and `.7z.002` into one folder, extract `.001` with 7-Zip → `HackiOS-vayu-1.0-kugg_tech.zip` (do not unzip; flash in TWRP).
 
-- **Данные Android (`userdata`) БУДУТ СТЁРТЫ!** При первом старте HackiOS автоматически форматирует раздел `userdata` в Apple HFS+ (`var_userdata=1 var_hfs=1`) для `/private/var`. Сделайте бэкап всех фото, переписок и файлов до прошивки!
-- **Только для POCO X3 Pro (`vayu`)** — в скрипте установки стоит защита по `ro.product.device == vayu` и разметке `super`.
-- Сама система Android (`super`, `cust`, `persist`) не удаляется (`system.apfs` ложится только в свободный хвост `super` после 5 GiB), но при возврате в Android потребуется **Format Data** в TWRP.
-- Сборка полностью очищена от личных/тестовых медиафайлов — внутри нет сторонних фото, звонков, контактов или аккаунтов.
+## SHA-256
+```
+dd5bedca0261fa14bc75e87a3a1c480879bfc3b5472da3316585a27b5e29079e  HackiOS-vayu-1.0-kugg_tech.zip
+16d478793ba44dbd1e3d1f4cd231bec7c3c159b3e532cb46ce06cc7d3c0348db  HackiOS-vayu-1.0-kugg_tech.zip.7z.001
+3198fd74e2cfe003ff357cffc717daf6f1f3f9a6be49b87f8d7b527cdad85880  HackiOS-vayu-1.0-kugg_tech.zip.7z.002
+4dc86b30d1dcace51913917624f89373ff6349dbd31e154a2dfd01ce31148aba  HackiOS-vayu-Restore-Android.zip
+7921ca7d68cd1842463d795d37f1a49dff379bcf40db957a5a21343620918211  VayuTouch.ipa
+```
 
----
-
-## Что работает в v1.0
-- Загрузка через `xnuloader` с графическим меню (`Boot iOS`, `Reboot to Android`, `Power off`).
-- Графика Adreno 640 через Mesa/freedreno (OpenGL ES) с целевой частотой **60–65 Hz** без лишнего перегрева.
-- Тачскрин Novatek NT36675 + встроенное приложение **«Тач Vayu»** (14 режимов коррекции координат для экранов, у которых половина экрана реагирует наоборот).
-- Динамики, 3.5 мм джек, настройка силы вибро (`VayuHaptic`), встроенный микрофон и работающий **Диктофон** (`VoiceMemos`).
-- Основная и фронтальная камеры, автофокус, фонарик, сохранение фото в JPEG и отображение в «Фото».
-- Wi-Fi, сохранение данных iOS между перезагрузками, `Sileo` (Procursus), `TrollStore` (установка `.ipa`), `Filza`, `VayuPerformance`, `FakePass`.
-
-## Честные ограничения (что НЕ работает)
-- **Нет Deep Sleep**: экран тухнет, частоты снижаются, но глубокого сна нет — высокий расход батареи в простое и нагрев под нагрузкой.
-- **Нет Apple ID / App Store / iCloud / AirDrop / Apple Pay** (нет аппаратного Secure Enclave и FairPlay). Приложения ставятся через `TrollStore` (`.ipa`) или `Sileo`.
-- **Нет полноценного Bluetooth и GPS**.
-- **Сотовая связь и звонки** не готовы для повседневного использования (модем в экспериментальном статусе).
-- **Нет аппаратного видеоэнкодера / HEVC и нативного Metal для игр**: фото кодируются в JPEG на CPU (~2–3 с), интерфейс работает через OpenGL ES.
-- На некоторых ревизиях дисплея (Tianma) из коробки может быть инвертирована половина тачскрина — это обходится через встроенное приложение **«Тач Vayu»** (по умолчанию режим `0` под Huaxing).
-
----
-
-## Файлы релиза
-- **`HackiOS-vayu-1.0-kugg_tech.zip`** (~2.5 ГБ) — полный TWRP-архив («всё в одном»: `boot` + `system.apfs` + встроенный `VayuTouch`).
-- **`VayuTouch.ipa`** (~17 КБ) — отдельная копия утилиты фикса тачскрина (уже вшита в прошивку, дополнительно можно ставить через `TrollStore`).
-- **`HackiOS-vayu-Restore-Android.zip`** (~21 МБ) — возврат стокового `boot.img` Android.
-
-## Как установить
-1. Скопируйте `HackiOS-vayu-1.0-kugg_tech.zip` на телефон (или USB-OTG / SD-карту).
-2. Загрузитесь в **TWRP** → **Install** → выберите `HackiOS-vayu-1.0-kugg_tech.zip` → свайп.
-3. После завершения нажмите **Reboot**.
-
----
-
-*Основано на открытом проекте HackiOS (OOSEX GANG). Сборка и доработки под `vayu`: **kugg_tech**.*
+## Статус / Status
+Работает / Works: загрузка, UI, тач (+VayuTouch), звук, микрофон, камера, Wi-Fi, TrollStore/Sileo. Не работает / Not working: Apple ID/App Store, Bluetooth, GPS, стабильные звонки, deep sleep. См. README.

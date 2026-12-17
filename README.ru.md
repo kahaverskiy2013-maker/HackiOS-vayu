@@ -72,6 +72,63 @@
 
 ---
 
+---
+
+## 📦 Как собрать две части архива в одну прошивку
+
+Из-за лимита GitHub (2 GiB на файл) прошивка выложена в двух томах 7-Zip:
+
+| Файл | Размер |
+|---|---|
+| `HackiOS-vayu-1.0-kugg_tech.zip.7z.001` | 1 992 294 400 байт |
+| `HackiOS-vayu-1.0-kugg_tech.zip.7z.002` | 487 855 732 байт |
+
+1. Скачайте **оба** файла (`.001` и `.002`) в **одну и ту же папку**, не переименовывая.
+2. **Windows**: установите [7-Zip](https://www.7-zip.org/), правый клик по `.001` → **7-Zip → Распаковать здесь**. `.002` подхватится сам.
+3. **Linux**: `7z x HackiOS-vayu-1.0-kugg_tech.zip.7z.001` (пакет `p7zip-full`).
+4. **macOS**: `brew install p7zip`, затем `7z x HackiOS-vayu-1.0-kugg_tech.zip.7z.001`.
+5. На выходе получится один файл **`HackiOS-vayu-1.0-kugg_tech.zip`** (~2,5 ГБ) — его **не распаковывайте**, это и есть TWRP-прошивка.
+6. Проверьте контрольные суммы (`sha256sum -c SHA256SUMS.txt` или `certutil -hashfile <файл> SHA256` в Windows):
+
+```
+dd5bedca0261fa14bc75e87a3a1c480879bfc3b5472da3316585a27b5e29079e  HackiOS-vayu-1.0-kugg_tech.zip
+16d478793ba44dbd1e3d1f4cd231bec7c3c159b3e532cb46ce06cc7d3c0348db  HackiOS-vayu-1.0-kugg_tech.zip.7z.001
+3198fd74e2cfe003ff357cffc717daf6f1f3f9a6be49b87f8d7b527cdad85880  HackiOS-vayu-1.0-kugg_tech.zip.7z.002
+4dc86b30d1dcace51913917624f89373ff6349dbd31e154a2dfd01ce31148aba  HackiOS-vayu-Restore-Android.zip
+7921ca7d68cd1842463d795d37f1a49dff379bcf40db957a5a21343620918211  VayuTouch.ipa
+```
+
+> Если `7-Zip` пишет «Unexpected end of data» или «Data error» — один из томов скачался не полностью, скачайте заново и сверьте SHA-256.
+
+## 🧩 Что внутри прошивки
+
+- `boot.img` — ядро XNU 8796 (iOS 16.5) + `xnuloader` + initramfs с `init`.
+- `system/part_00..02` — образ `system.apfs`, разрезанный на куски ≤ 900 MiB (для записи в хвост `super`).
+- `tools/write-sysimg.sh`, `META-INF/` — установщик для TWRP (проверяет, что устройство `vayu`, пишет `boot` и проверяет блоки после записи).
+- Баннер установки: `HackiOS v1.0 for POCO X3 Pro (vayu)` / `by kugg_tech`.
+
+## 🔧 Дополнительные файлы релиза
+
+- `HackiOS-vayu-Restore-Android.zip` — вернуть стоковую загрузку Android (после этого сделайте **Format Data** в TWRP).
+- `VayuTouch.ipa` — приложение «Тач Vayu» (уже встроено в прошивку; `.ipa` нужен для ручной установки через TrollStore).
+- `SHA256SUMS.txt` — контрольные суммы.
+
+## ❓ Частые вопросы
+
+**Потеряю ли я данные Android?** Да. `userdata` форматируется в HFS+ при первом запуске. Делайте полный бэкап.
+
+**Можно вернуться на Android?** Да: `HackiOS-vayu-Restore-Android.zip` в TWRP + Format Data.
+
+**Подходит ли для других телефонов?** Нет, только POCO X3 Pro (`vayu`). Установщик откажется работать на другом устройстве.
+
+**Экран реагирует «наоборот» на одной половине.** Откройте «Тач Vayu» и выберите режим 1–13 (сохраняется после перезагрузки).
+
+**Телефон греется / быстро садится батарея.** Глубокого сна нет. Используйте профиль «Баланс» в приложении `VayuPerformance`; частота экрана ограничена 60–65 Гц.
+
+**Не загружается.** В меню `xnuloader` выберите `Reboot to Android` и прошейте `Restore-Android.zip`; при баге приложите лог (`fastboot oem log`) в Issues.
+
+**Можно ли ставить приложения из App Store?** Нет (нет SEP/FairPlay). Ставьте `.ipa` через TrollStore или пакеты через Sileo.
+
 ## 🌱 Проект развивается
 
 HackiOS — живой проект: v1.0 это только начало. В планах — улучшение батареи (Deep Sleep), Bluetooth/GPS, звонки, Metal и совместимость с другими панелями. Новые версии будут выходить в **Releases**.
